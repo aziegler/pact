@@ -26,7 +26,7 @@ impl Server {
     fn start() -> Server {
         let key = generate_key().unwrap();
         let public = key.verifying_key();
-        let state = AppState::new(db::open_in_memory().unwrap(), key);
+        let state = AppState::new(db::open_in_memory().unwrap(), key).unwrap();
         db::add_user(&state.db(), "parent", PASSWORD, Role::Approver).unwrap();
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -178,7 +178,7 @@ fn fetches_rules_and_reports_usage_and_events() {
     assert_eq!(devices[0]["config_version"], 2);
 
     // Stopping is reported straight away.
-    agent.stop("test over");
+    agent.stop("test over", false);
     let events = server.call("GET", "/api/events?limit=1", None);
     assert_eq!(events[0]["message"], "Pact stopped: test over");
 }

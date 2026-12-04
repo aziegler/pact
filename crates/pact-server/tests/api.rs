@@ -7,26 +7,52 @@ use pact_core::{generate_key, verify_config};
 use pact_server::auth::Role;
 use pact_server::{AppState, Shared, db, router};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 const PASSWORD: &str = "correct horse battery";
 
+/// A push request as a push service would get it.
+struct Sent {
+    endpoint: String,
+    request: axum::http::Request<Vec<u8>>,
+}
+
 struct Test {
     state: Shared,
     public: pact_core::signed_key::VerifyingKey,
+    sent: Arc<Mutex<Vec<Sent>>>,
 }
 
 impl Test {
     fn new() -> Test {
         let key = generate_key().unwrap();
         let public = key.verifying_key();
-        let state = AppState::new(db::open_in_memory().unwrap(), key);
+        let sent: Arc<Mutex<Vec<Sent>>> = Arc::default();
+        let recorder = Arc::clone(&sent);
+        // Push addresses containing "gone" answer as an unsubscribed browser.
+        let deliver: pact_server::push::Deliver = Arc::new(move |target, _, request| {
+            recorder.lock().unwrap().push(Sent {
+                endpoint: target.endpoint.clone(),
+                request,
+            });
+            Ok(if target.endpoint.contains("gone") {
+                410
+            } else {
+                201
+            })
+        });
+        let state = AppState::with_delivery(db::open_in_memory().unwrap(), key, deliver).unwrap();
         {
             let db = state.db();
             db::add_user(&db, "parent", PASSWORD, Role::Approver).unwrap();
             db::add_user(&db, "him", PASSWORD, Role::Member).unwrap();
         }
-        Test { state, public }
+        Test {
+            state,
+            public,
+            sent,
+        }
     }
 
     async fn call(
@@ -652,4 +678,309 @@ async fn members_can_change_their_own_password() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ------------------------------------------------------------ notifications
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+
+/// A browser: its push address and keys, as the Push API gives them.
+struct Browser {
+    endpoint: String,
+    secret: p256::SecretKey,
+    auth: [u8; 16],
+}
+
+impl Browser {
+    fn new(n: u8) -> Browser {
+        Browser {
+            endpoint: format!("https://push.example.org/browser-{n}"),
+            secret: p256::SecretKey::from_slice(&[n; 32]).unwrap(),
+            auth: [n; 16],
+        }
+    }
+
+    fn subscription(&self) -> Value {
+        let public = self.secret.public_key().to_encoded_point(false);
+        json!({
+            "endpoint": self.endpoint,
+            "keys": {
+                "p256dh": URL_SAFE_NO_PAD.encode(public.as_bytes()),
+                "auth": URL_SAFE_NO_PAD.encode(self.auth),
+            },
+            "label": "Firefox on Linux",
+        })
+    }
+
+    /// What the service worker would get.
+    fn read(&self, sent: &Sent) -> Value {
+        let auth = web_push_native::Auth::clone_from_slice(&self.auth);
+        let plain =
+            web_push_native::decrypt(sent.request.body().clone(), &self.secret, &auth).unwrap();
+        serde_json::from_slice(&plain).unwrap()
+    }
+}
+
+impl Test {
+    async fn subscribe(&self, who: &str, browser: &Browser) -> i64 {
+        let (status, body, _) = self
+            .call("POST", "/api/push", Some(who), Some(browser.subscription()))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["id"].as_i64().unwrap()
+    }
+
+    /// Waits for `count` push requests in all, sent from a background thread.
+    async fn sent(&self, count: usize) -> std::sync::MutexGuard<'_, Vec<Sent>> {
+        for _ in 0..200 {
+            if self.sent.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let sent = self.sent.lock().unwrap();
+        assert_eq!(sent.len(), count, "push requests sent");
+        sent
+    }
+
+    /// Makes sure nothing more goes out.
+    async fn no_more_than(&self, count: usize) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(self.sent.lock().unwrap().len(), count, "push requests sent");
+    }
+}
+
+#[tokio::test]
+async fn push_subscriptions_are_checked_and_private() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+
+    let mut bad = Browser::new(1).subscription();
+    bad["endpoint"] = json!("https://192.168.1.1/push");
+    let (status, _, _) = t.call("POST", "/api/push", Some(&him), Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = t
+        .call(
+            "POST",
+            "/api/push",
+            None,
+            Some(Browser::new(1).subscription()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let his = t.subscribe(&him, &Browser::new(1)).await;
+    let (_, list, _) = t.call("GET", "/api/push", Some(&him), None).await;
+    // 65 bytes, base64url: the key browsers subscribe with.
+    assert_eq!(list["public_key"].as_str().unwrap().len(), 87);
+    assert_eq!(list["subscriptions"][0]["topics"], json!(["requests"]));
+    assert_eq!(list["subscriptions"][0]["label"], "Firefox on Linux");
+
+    let (_, list, _) = t.call("GET", "/api/push", Some(&parent), None).await;
+    assert_eq!(list["subscriptions"], json!([]));
+    assert_eq!(list["default_topics"], json!(["problems", "requests"]));
+    for (method, path, body) in [
+        (
+            "PUT",
+            format!("/api/push/{his}"),
+            Some(json!({"topics": []})),
+        ),
+        ("DELETE", format!("/api/push/{his}"), None),
+        ("POST", format!("/api/push/{his}/test"), None),
+    ] {
+        let (status, _, _) = t.call(method, &path, Some(&parent), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    let (status, _, _) = t
+        .call(
+            "PUT",
+            &format!("/api/push/{his}"),
+            Some(&him),
+            Some(json!({"topics": ["limits", "requests"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list, _) = t.call("GET", "/api/push", Some(&him), None).await;
+    assert_eq!(
+        list["subscriptions"][0]["topics"],
+        json!(["limits", "requests"])
+    );
+
+    // A test reaches only that browser, readable by it alone.
+    let (status, _, _) = t
+        .call("POST", &format!("/api/push/{his}/test"), Some(&him), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    {
+        let sent = t.sent(1).await;
+        assert_eq!(sent[0].endpoint, "https://push.example.org/browser-1");
+        let headers = sent[0].request.headers();
+        assert!(
+            headers["authorization"]
+                .to_str()
+                .unwrap()
+                .starts_with("vapid t=")
+        );
+        assert_eq!(headers["content-encoding"], "aes128gcm");
+        assert_eq!(
+            Browser::new(1).read(&sent[0])["body"],
+            "Notifications work here."
+        );
+    }
+
+    let (status, _, _) = t
+        .call("DELETE", &format!("/api/push/{his}"), Some(&him), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list, _) = t.call("GET", "/api/push", Some(&him), None).await;
+    assert_eq!(list["subscriptions"], json!([]));
+}
+
+#[tokio::test]
+async fn requests_notify_approvers_and_decisions_notify_whoever_asked() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    t.call("PUT", "/api/config", Some(&parent), Some(rules(60)))
+        .await;
+    let parents_phone = Browser::new(1);
+    let his_phone = Browser::new(2);
+    t.subscribe(&parent, &parents_phone).await;
+    t.subscribe(&him, &his_phone).await;
+
+    let (_, request, _) = t
+        .call(
+            "POST",
+            "/api/requests",
+            Some(&him),
+            Some(json!({"rules": rules(90), "note": "exam week is over"})),
+        )
+        .await;
+    let id = request["id"].as_i64().unwrap();
+    {
+        let sent = t.sent(1).await;
+        assert_eq!(sent[0].endpoint, parents_phone.endpoint);
+        let message = parents_phone.read(&sent[0]);
+        assert_eq!(message["title"], "him asks for a change");
+        assert_eq!(message["body"], "exam week is over");
+        assert_eq!(message["url"], "/requests");
+    }
+
+    t.call(
+        "POST",
+        &format!("/api/requests/{id}/approve"),
+        Some(&parent),
+        Some(json!({"note": "enjoy"})),
+    )
+    .await;
+    {
+        let sent = t.sent(2).await;
+        assert_eq!(sent[1].endpoint, his_phone.endpoint);
+        let message = his_phone.read(&sent[1]);
+        assert_eq!(message["title"], "Your request was approved");
+        assert_eq!(message["body"], "parent: enjoy");
+    }
+
+    // An approver's own changes need no notification.
+    t.call("PUT", "/api/config", Some(&parent), Some(rules(30)))
+        .await;
+    t.no_more_than(2).await;
+}
+
+#[tokio::test]
+async fn device_problems_and_fresh_limits_notify_who_asked_for_them() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let device = enrol(&t, &parent).await;
+    let phone = Browser::new(1);
+    let id = t.subscribe(&parent, &phone).await;
+    let report = |events: Value| json!({"device_time": chrono::Utc::now().timestamp(), "usage": [], "events": events});
+    let now = chrono::Utc::now().timestamp();
+
+    // Problems by default, limits not.
+    t.call(
+        "POST",
+        "/api/device/report",
+        Some(&device),
+        Some(report(json!([
+            {"at": now, "message": "Pact started, rules version 1"},
+            {"at": now, "kind": "problem", "message": "Pact stopped: asked to stop (systemctl stop or kill)"},
+            {"at": now, "kind": "limit", "message": "Games: 5 minutes left today."},
+        ]))),
+    )
+    .await;
+    {
+        let sent = t.sent(1).await;
+        let message = phone.read(&sent[0]);
+        assert_eq!(message["title"], "PC");
+        assert_eq!(
+            message["body"],
+            "Pact stopped: asked to stop (systemctl stop or kill)"
+        );
+    }
+    let (_, events, _) = t.call("GET", "/api/events", Some(&parent), None).await;
+    let kinds: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "problem").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| **k == "limit").count(), 1);
+
+    // With limits on: a stale notice stays quiet, a fresh one is sent.
+    t.call(
+        "PUT",
+        &format!("/api/push/{id}"),
+        Some(&parent),
+        Some(json!({"topics": ["limits"]})),
+    )
+    .await;
+    t.call(
+        "POST",
+        "/api/device/report",
+        Some(&device),
+        Some(report(json!([
+            {"at": now - 3600, "kind": "limit", "message": "Games: today's limit is reached."},
+        ]))),
+    )
+    .await;
+    t.no_more_than(1).await;
+    t.call(
+        "POST",
+        "/api/device/report",
+        Some(&device),
+        Some(report(json!([
+            {"at": now, "kind": "limit", "message": "Games: 1 minute left today."},
+        ]))),
+    )
+    .await;
+    {
+        let sent = t.sent(2).await;
+        assert_eq!(phone.read(&sent[1])["body"], "Games: 1 minute left today.");
+    }
+}
+
+#[tokio::test]
+async fn browsers_that_unsubscribed_are_forgotten() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let mut browser = Browser::new(1);
+    browser.endpoint = "https://push.example.org/gone".into();
+    let id = t.subscribe(&parent, &browser).await;
+    t.call("POST", &format!("/api/push/{id}/test"), Some(&parent), None)
+        .await;
+    drop(t.sent(1).await);
+    for _ in 0..100 {
+        let (_, list, _) = t.call("GET", "/api/push", Some(&parent), None).await;
+        if list["subscriptions"] == json!([]) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the subscription is still there");
 }

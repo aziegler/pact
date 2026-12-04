@@ -174,9 +174,30 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 | Rules | Night windows and budget groups. The approver saves (signs a new version); a member sends the change as a request with a note |
 | Requests | Each proposal as a list of what it changes, with Approve and Reject for the approver |
 | Devices | Status, adding a device (the token is shown once) and revoking one |
-| Account | Password change; for the approver, people and adding someone |
+| Account | Notifications for this browser, password change; for the approver, people and adding someone |
 
 Pages work on a phone and follow the system's light or dark setting.
+
+### Notifications
+
+Each person turns notifications on per browser or phone, on the Account page
+(Web Push: no app or account needed). Each place picks what it gets:
+
+| Topic | Sent to | When |
+|---|---|---|
+| Device problems | whoever ticked it (approvers by default) | Pact stopped by someone, killed (it wasn't running and didn't stop normally), rules refused, a file tampered with, apps it couldn't close, clock off by over 5 minutes, usage gone down |
+| Limit warnings | whoever ticked it (off by default) | Minutes left and limit reached, as the device showed them; skipped when they arrive more than 10 minutes late |
+| Change requests | approvers: new requests; members: answers to theirs | Never for changes you made yourself |
+
+A normal shutdown or logout isn't a problem. On Linux, Pact tells them apart
+from `systemctl stop` by asking systemd whether the system or the session is
+stopping.
+
+The server makes its push key on first start and keeps it in the database;
+messages are encrypted for each browser, so the push services (Google's,
+Apple's, Mozilla's) only pass them on. On iPhone and iPad, notifications only
+work once Pact is on the Home Screen (Share, Add to Home Screen), iOS 16.4 or
+later. A browser whose subscription ends is dropped at the next notification.
 
 The API, all under `/api`:
 
@@ -191,11 +212,13 @@ The API, all under `/api`:
 | `GET devices`, `POST devices`, `POST devices/{id}/revoke` | logged in / approver | Enrolling shows the device token once |
 | `GET usage?from=&to=`, `GET events?limit=` | logged in | Totals per device, day and group; device events |
 | `GET apps?from=&to=` | logged in | Time per device, day and program |
+| `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
 
-The server keeps the highest usage it has seen for each day, and records an
-event when a device reports less (its count was reset) or when its clock is
-more than 5 minutes off.
+The server keeps the highest usage it has seen for each day, and records a
+problem when a device reports less (its count was reset) or when its clock is
+more than 5 minutes off. Events are `info`, `problem` or `limit`; problems are
+highlighted on Today.
 
 ## Deploying
 

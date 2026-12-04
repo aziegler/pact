@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use pact_core::EventKind;
 use serde::{Deserialize, Serialize};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -36,6 +37,8 @@ pub struct DayUsage {
 #[derive(Clone, Debug, Serialize)]
 pub struct ReportEvent {
     pub at: i64,
+    #[serde(skip_serializing_if = "EventKind::is_info")]
+    pub kind: EventKind,
     pub message: String,
 }
 
@@ -297,17 +300,28 @@ mod tests {
                 seconds: BTreeMap::from([("Games".to_owned(), 60)]),
                 apps: BTreeMap::from([("game".to_owned(), 60)]),
             }],
-            events: vec![ReportEvent {
-                at: 4,
-                message: "hi".into(),
-            }],
+            events: vec![
+                ReportEvent {
+                    at: 4,
+                    kind: EventKind::Info,
+                    message: "hi".into(),
+                },
+                ReportEvent {
+                    at: 5,
+                    kind: EventKind::Problem,
+                    message: "oops".into(),
+                },
+            ],
         };
         assert_eq!(
             serde_json::to_value(&report).unwrap(),
             serde_json::json!({
                 "device_time": 5,
                 "usage": [{"day": "2026-12-04", "seconds": {"Games": 60}, "apps": {"game": 60}}],
-                "events": [{"at": 4, "message": "hi"}],
+                "events": [
+                    {"at": 4, "message": "hi"},
+                    {"at": 5, "kind": "problem", "message": "oops"},
+                ],
             })
         );
     }

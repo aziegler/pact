@@ -41,7 +41,7 @@ fn serve(
     let key_text =
         std::fs::read_to_string(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
     let key = signing_key_from_text(&key_text)?;
-    let state = AppState::new(db::open(db_path)?, key);
+    let state = AppState::new(db::open(db_path)?, key)?;
     let app = match dashboard {
         Some(dir) => {
             if !dir.join("index.html").exists() {

@@ -2,6 +2,7 @@
 //! configuration a device is allowed to believe.
 
 pub mod budget;
+pub mod event;
 pub mod sample;
 pub mod schedule;
 #[cfg(feature = "signing")]
@@ -16,6 +17,7 @@ pub mod signed_key {
 pub use budget::{
     Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, Notice, OTHER_APPS, Review,
 };
+pub use event::EventKind;
 pub use sample::Sample;
 pub use schedule::{Config, ConfigError, NightWindow, Rules, Schedule, Warning, WarningTracker};
 #[cfg(feature = "signing")]

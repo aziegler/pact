@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use pact_core::EventKind;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -83,17 +84,63 @@ CREATE TABLE IF NOT EXISTS events (
     message     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_at ON events (at);
+
+CREATE TABLE IF NOT EXISTS settings (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Browsers and phones that turned notifications on.
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    endpoint   TEXT NOT NULL UNIQUE,
+    p256dh     TEXT NOT NULL,
+    auth       TEXT NOT NULL,
+    label      TEXT NOT NULL DEFAULT '',
+    topics     TEXT NOT NULL,
+    -- Who to contact about this server, for the push service: its address.
+    contact    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_error TEXT
+);
 ";
+
+/// Columns added after the first release, for databases that predate them.
+fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    add_column(db, "events", "kind", "TEXT NOT NULL DEFAULT 'info'")
+}
+
+fn add_column(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> rusqlite::Result<()> {
+    let exists = db
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+        ))?
+        .exists([column])?;
+    if !exists {
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))?;
+    }
+    Ok(())
+}
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.execute_batch(SCHEMA)?;
+    migrate(&db)?;
     Ok(db)
 }
 
 pub fn open_in_memory() -> rusqlite::Result<Connection> {
     let db = Connection::open_in_memory()?;
     db.execute_batch(SCHEMA)?;
+    migrate(&db)?;
     Ok(db)
 }
 
@@ -156,11 +203,17 @@ pub fn add_event(
     db: &Connection,
     device: Option<i64>,
     at: i64,
+    kind: EventKind,
     message: &str,
 ) -> rusqlite::Result<()> {
+    let kind = match kind {
+        EventKind::Info => "info",
+        EventKind::Problem => "problem",
+        EventKind::Limit => "limit",
+    };
     db.execute(
-        "INSERT INTO events (device_id, at, received_at, message) VALUES (?1, ?2, ?3, ?4)",
-        params![device, at, crate::now(), message],
+        "INSERT INTO events (device_id, at, received_at, kind, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![device, at, crate::now(), kind, message],
     )?;
     Ok(())
 }

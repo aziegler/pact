@@ -243,3 +243,12 @@ ul.changes li::before { content: "•"; position: absolute; left: 0.2rem; color:
 .chart line.limit { stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 5 4; }
 .chart line.axis { stroke: var(--line); }
 .chart text.tick { fill: var(--muted); font-size: 11px; }
+
+/* Device problems stand out among the events. */
+ul.events li.problem > span:last-child { color: var(--warn); font-weight: 600; }
+
+/* Notifications */
+ul.subscriptions li { border-bottom: 1px solid var(--line); padding: 0.5rem 0; }
+ul.subscriptions li:last-child { border-bottom: none; }
+ul.subscriptions .topics { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-top: 0.35rem; }
+label.check { flex-direction: row; align-items: center; gap: 0.4rem; color: var(--text); }

@@ -2,6 +2,7 @@
 
 mod api;
 mod pages;
+mod push;
 mod util;
 
 use dioxus::prelude::*;
@@ -67,6 +68,10 @@ fn App() -> Element {
     rsx! {
         document::Stylesheet { href: STYLE }
         document::Title { "Pact" }
+        document::Link { rel: "manifest", href: "/manifest.webmanifest" }
+        document::Link { rel: "icon", href: "/icon-192.png", r#type: "image/png" }
+        document::Link { rel: "apple-touch-icon", href: "/apple-touch-icon.png" }
+        document::Meta { name: "theme-color", content: "#2f6f5e" }
         {body}
     }
 }

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::NaiveDate;
-use pact_core::Ledger;
+use pact_core::{EventKind, Ledger};
 use serde::{Deserialize, Serialize};
 
 use crate::files::write_atomic;
@@ -22,6 +22,8 @@ pub struct Event {
     pub seq: u64,
     /// Unix seconds.
     pub at: i64,
+    #[serde(default, skip_serializing_if = "EventKind::is_info")]
+    pub kind: EventKind,
     pub message: String,
 }
 
@@ -48,6 +50,10 @@ pub struct State {
     /// This device's name on the server, once it has said.
     #[serde(default)]
     pub device_name: Option<String>,
+    /// Whether the agent last ended by being asked to stop, rather than
+    /// being killed or losing power.
+    #[serde(default)]
+    pub clean_stop: bool,
 }
 
 impl State {
@@ -61,6 +67,7 @@ impl State {
             dropped: 0,
             next_seq: 0,
             device_name: None,
+            clean_stop: false,
         }
     }
 
@@ -85,7 +92,7 @@ impl State {
         write_atomic(path, &text).map_err(|e| e.to_string())
     }
 
-    pub fn push_event(&mut self, at: i64, message: impl Into<String>) {
+    pub fn push_event(&mut self, at: i64, kind: EventKind, message: impl Into<String>) {
         if self.events.len() >= MAX_EVENTS {
             self.events.remove(0);
             self.dropped += 1;
@@ -94,6 +101,7 @@ impl State {
         self.events.push(Event {
             seq: self.next_seq,
             at,
+            kind,
             message: message.into(),
         });
     }
@@ -136,7 +144,7 @@ mod tests {
     fn full_event_queue_drops_the_oldest_and_counts_it() {
         let mut state = State::new(day(1));
         for i in 0..MAX_EVENTS + 3 {
-            state.push_event(i as i64, format!("e{i}"));
+            state.push_event(i as i64, EventKind::Info, format!("e{i}"));
         }
         assert_eq!(state.events.len(), MAX_EVENTS);
         assert_eq!(state.events[0].message, "e3");

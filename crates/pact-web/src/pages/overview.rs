@@ -230,7 +230,7 @@ fn EventsCard() -> Element {
             }
             ul { class: "events",
                 for event in list {
-                    li { key: "{event.id}",
+                    li { key: "{event.id}", class: if event.kind == "problem" { "problem" },
                         span { class: "muted time", "{when(event.at)}" }
                         span { class: "device", {event.device.clone().unwrap_or_else(|| "server".into())} }
                         span { "{event.message}" }

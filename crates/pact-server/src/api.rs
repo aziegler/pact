@@ -4,11 +4,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use chrono::NaiveDate;
 use pact_core::signed_key::SigningKey;
-use pact_core::{Config, Rules, sign_config};
+use pact_core::{Config, EventKind, Rules, sign_config};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use crate::auth::{
 };
 use crate::db::{self, User};
 use crate::error::{ApiError, ApiResult};
+use crate::push::{self, Audience, Message, Topic};
 use crate::{Shared, now};
 
 /// A device's clock this far from the server's is reported as an event.
@@ -45,6 +46,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/usage", get(get_usage))
         .route("/api/apps", get(get_apps))
         .route("/api/events", get(get_events))
+        .route("/api/push", get(list_push).post(subscribe_push))
+        .route("/api/push/{id}", put(update_push).delete(delete_push))
+        .route("/api/push/{id}/test", post(test_push))
         .route("/api/device/config", get(device_config))
         .route("/api/device/report", post(device_report))
         // Unknown API paths answer in JSON, not with the dashboard's page.
@@ -271,7 +275,28 @@ async fn create_request(
             now()
         ],
     )?;
-    Ok(Json(json!({ "id": db.last_insert_rowid() })))
+    let id = db.last_insert_rowid();
+    let targets = push::targets(
+        &db,
+        Topic::Requests,
+        Audience::Approvers { except: user.id },
+    )?;
+    drop(db);
+    push::send(
+        &state,
+        targets,
+        Message {
+            title: format!("{} asks for a change", user.name),
+            body: if body.note.trim().is_empty() {
+                "Open it to see what would change.".into()
+            } else {
+                body.note.trim().to_owned()
+            },
+            url: "/requests".into(),
+            tag: format!("request-{id}"),
+        },
+    );
+    Ok(Json(json!({ "id": id })))
 }
 
 async fn list_requests(State(state): State<Shared>, _: User) -> ApiResult<Json<Vec<Value>>> {
@@ -304,21 +329,52 @@ async fn list_requests(State(state): State<Shared>, _: User) -> ApiResult<Json<V
     Ok(Json(rows))
 }
 
-fn pending_request(db: &Connection, id: i64) -> ApiResult<Rules> {
-    let found: Option<(String, String)> = db
+/// The rules a pending request proposes, and who proposed them.
+fn pending_request(db: &Connection, id: i64) -> ApiResult<(Rules, i64)> {
+    let found: Option<(String, String, i64)> = db
         .query_row(
-            "SELECT status, config_json FROM requests WHERE id = ?1",
+            "SELECT status, config_json, proposed_by FROM requests WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (status, rules) = found.ok_or(ApiError::NotFound)?;
+    let (status, rules, proposer) = found.ok_or(ApiError::NotFound)?;
     if status != "pending" {
         return Err(ApiError::Conflict(format!(
             "this request is already {status}"
         )));
     }
-    Ok(serde_json::from_str(&rules)?)
+    Ok((serde_json::from_str(&rules)?, proposer))
+}
+
+/// Tells whoever asked what was decided, unless they decided it themselves.
+fn tell_decision(
+    state: &Shared,
+    db: &Connection,
+    id: i64,
+    proposer: i64,
+    decider: &User,
+    message: Message,
+) -> ApiResult<()> {
+    if proposer != decider.id {
+        let targets = push::targets(db, Topic::Requests, Audience::User(proposer))?;
+        push::send(
+            state,
+            targets,
+            Message {
+                tag: format!("request-{id}"),
+                ..message
+            },
+        );
+    }
+    Ok(())
+}
+
+fn decision_body(decider: &User, note: &str, otherwise: String) -> String {
+    match note.trim() {
+        "" => otherwise,
+        note => format!("{}: {note}", decider.name),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -335,7 +391,7 @@ async fn approve_request(
 ) -> ApiResult<Json<Value>> {
     let mut db = state.db();
     let transaction = db.transaction()?;
-    let rules = pending_request(&transaction, id)?;
+    let (rules, proposer) = pending_request(&transaction, id)?;
     let version = apply_rules(&transaction, state.key(), rules, user.id, Some(id))?;
     transaction.execute(
         "UPDATE requests SET status = 'approved', decided_by = ?1, decided_at = ?2,
@@ -343,6 +399,17 @@ async fn approve_request(
         params![user.id, now(), decision.note, id],
     )?;
     transaction.commit()?;
+    let message = Message {
+        title: "Your request was approved".into(),
+        body: decision_body(
+            &user,
+            &decision.note,
+            format!("Rules version {version} is on its way to the devices."),
+        ),
+        url: "/requests".into(),
+        tag: String::new(),
+    };
+    tell_decision(&state, &db, id, proposer, &user, message)?;
     Ok(Json(json!({ "version": version })))
 }
 
@@ -353,12 +420,19 @@ async fn reject_request(
     Json(decision): Json<Decision>,
 ) -> ApiResult<StatusCode> {
     let db = state.db();
-    pending_request(&db, id)?;
+    let (_, proposer) = pending_request(&db, id)?;
     db.execute(
         "UPDATE requests SET status = 'rejected', decided_by = ?1, decided_at = ?2,
          decision_note = ?3 WHERE id = ?4",
         params![user.id, now(), decision.note, id],
     )?;
+    let message = Message {
+        title: "Your request was rejected".into(),
+        body: decision_body(&user, &decision.note, "The rules stay as they are.".into()),
+        url: "/requests".into(),
+        tag: String::new(),
+    };
+    tell_decision(&state, &db, id, proposer, &user, message)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -513,7 +587,7 @@ async fn get_events(
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
     let db = state.db();
     let mut statement = db.prepare(
-        "SELECT e.id, d.name, e.at, e.received_at, e.message
+        "SELECT e.id, d.name, e.at, e.received_at, e.message, e.kind
          FROM events e LEFT JOIN devices d ON d.id = e.device_id
          ORDER BY e.at DESC, e.id DESC LIMIT ?1",
     )?;
@@ -525,6 +599,7 @@ async fn get_events(
                 "at": row.get::<_, i64>(2)?,
                 "received_at": row.get::<_, i64>(3)?,
                 "message": row.get::<_, String>(4)?,
+                "kind": row.get::<_, String>(5)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -583,6 +658,9 @@ pub struct DayUsage {
 #[serde(deny_unknown_fields)]
 pub struct DeviceEvent {
     pub at: i64,
+    /// Absent from agents that predate it: then it's info.
+    #[serde(default)]
+    pub kind: EventKind,
     pub message: String,
 }
 
@@ -606,6 +684,8 @@ async fn device_report(
     let server_time = now();
     let mut db = state.db();
     let transaction = db.transaction()?;
+    // What's worth a notification, once the report is stored.
+    let mut notable: Vec<(EventKind, i64, String)> = Vec::new();
 
     // Clock: an event when it goes out of tolerance, and when it comes back.
     let offset = report.device_time - server_time;
@@ -619,17 +699,21 @@ async fn device_report(
     if is_off && !was_off {
         let minutes = offset.abs() / 60;
         let direction = if offset > 0 { "ahead of" } else { "behind" };
+        let message = format!("clock is {minutes} minutes {direction} the server");
         db::add_event(
             &transaction,
             Some(device.id),
             server_time,
-            &format!("clock is {minutes} minutes {direction} the server"),
+            EventKind::Problem,
+            &message,
         )?;
+        notable.push((EventKind::Problem, server_time, message));
     } else if was_off && !is_off {
         db::add_event(
             &transaction,
             Some(device.id),
             server_time,
+            EventKind::Info,
             "clock is correct again",
         )?;
     }
@@ -654,16 +738,19 @@ async fn device_report(
             if let Some(stored) = stored
                 && seconds < stored
             {
+                let message = format!(
+                    "{group} on {day_text} went down from {} to {} minutes",
+                    stored / 60,
+                    seconds / 60
+                );
                 db::add_event(
                     &transaction,
                     Some(device.id),
                     server_time,
-                    &format!(
-                        "{group} on {day_text} went down from {} to {} minutes",
-                        stored / 60,
-                        seconds / 60
-                    ),
+                    EventKind::Problem,
+                    &message,
                 )?;
+                notable.push((EventKind::Problem, server_time, message));
                 continue;
             }
             transaction.execute(
@@ -687,7 +774,16 @@ async fn device_report(
 
     for event in &report.events {
         let message: String = event.message.chars().take(MAX_EVENT_LENGTH).collect();
-        db::add_event(&transaction, Some(device.id), event.at, &message)?;
+        db::add_event(
+            &transaction,
+            Some(device.id),
+            event.at,
+            event.kind,
+            &message,
+        )?;
+        if !event.kind.is_info() {
+            notable.push((event.kind, event.at, message));
+        }
     }
 
     // Budgets are shared: tell the device what the others used on its
@@ -708,9 +804,235 @@ async fn device_report(
     };
 
     transaction.commit()?;
+    for (topic, message) in report_notifications(&device.name, &notable, server_time) {
+        let targets = push::targets(&db, topic, Audience::All)?;
+        push::send(&state, targets, message);
+    }
     Ok(Json(json!({
         "server_time": server_time,
         "device": device.name,
         "others": others,
     })))
+}
+
+/// Limit notices older than this when they arrive aren't worth a ping.
+const LIMIT_NOTICE_FRESH: i64 = 10 * 60;
+
+/// One notification for a report's problems, and one for its latest fresh
+/// limit notice.
+fn report_notifications(
+    device: &str,
+    notable: &[(EventKind, i64, String)],
+    now: i64,
+) -> Vec<(Topic, Message)> {
+    let mut out = Vec::new();
+    let problems: Vec<&(EventKind, i64, String)> = notable
+        .iter()
+        .filter(|(kind, _, _)| *kind == EventKind::Problem)
+        .collect();
+    if let Some((_, first_at, first)) = problems.first() {
+        let (title, body) = if problems.len() == 1 {
+            (device.to_owned(), first.clone())
+        } else {
+            let mut lines: Vec<String> = problems.iter().take(3).map(|p| p.2.clone()).collect();
+            if problems.len() > 3 {
+                lines.push(format!("…and {} more", problems.len() - 3));
+            }
+            (
+                format!("{device}: {} problems", problems.len()),
+                lines.join("\n"),
+            )
+        };
+        out.push((
+            Topic::Problems,
+            Message {
+                title,
+                body,
+                url: "/".into(),
+                tag: format!("problem-{device}-{first_at}"),
+            },
+        ));
+    }
+    if let Some((_, _, message)) = notable
+        .iter()
+        .rev()
+        .find(|(kind, at, _)| *kind == EventKind::Limit && now - at <= LIMIT_NOTICE_FRESH)
+    {
+        out.push((
+            Topic::Limits,
+            Message {
+                title: device.to_owned(),
+                body: message.clone(),
+                url: "/".into(),
+                tag: format!("limit-{device}"),
+            },
+        ));
+    }
+    out
+}
+
+// ------------------------------------------------------------ notifications
+
+const MAX_PUSH_LABEL: usize = 100;
+
+fn default_topics(user: &User) -> Vec<Topic> {
+    match user.role {
+        Role::Approver => vec![Topic::Problems, Topic::Requests],
+        Role::Member => vec![Topic::Requests],
+    }
+}
+
+async fn list_push(State(state): State<Shared>, user: User) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let mut statement = db.prepare(
+        "SELECT id, endpoint, label, topics, created_at, last_error
+         FROM push_subscriptions WHERE user_id = ?1 ORDER BY id",
+    )?;
+    let subscriptions: Vec<Value> = statement
+        .query_map([user.id], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "endpoint": row.get::<_, String>(1)?,
+                "label": row.get::<_, String>(2)?,
+                "topics": push::topics_from_text(&row.get::<_, String>(3)?),
+                "created_at": row.get::<_, i64>(4)?,
+                "last_error": row.get::<_, Option<String>>(5)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({
+        "public_key": state.push().public_key,
+        "default_topics": default_topics(&user),
+        "subscriptions": subscriptions,
+    })))
+}
+
+#[derive(Deserialize)]
+struct NewSubscription {
+    endpoint: String,
+    keys: SubscriptionKeys,
+    #[serde(default)]
+    label: String,
+    topics: Option<Vec<Topic>>,
+}
+
+#[derive(Deserialize)]
+struct SubscriptionKeys {
+    p256dh: String,
+    auth: String,
+}
+
+/// Saves this browser's subscription. Subscribing again from the same browser
+/// replaces it, under whoever is logged in now.
+async fn subscribe_push(
+    State(state): State<Shared>,
+    user: User,
+    headers: HeaderMap,
+    Json(body): Json<NewSubscription>,
+) -> ApiResult<Json<Value>> {
+    push::check_subscription(&body.endpoint, &body.keys.p256dh, &body.keys.auth)
+        .map_err(ApiError::BadRequest)?;
+    // Push services want a way to reach whoever runs the server: its address.
+    let contact = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .filter(|origin| origin.starts_with("https://"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| "mailto:pact@localhost".into());
+    let topics = body.topics.unwrap_or_else(|| default_topics(&user));
+    let label: String = body.label.trim().chars().take(MAX_PUSH_LABEL).collect();
+    let db = state.db();
+    db.execute(
+        "INSERT INTO push_subscriptions
+             (user_id, endpoint, p256dh, auth, label, topics, contact, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (endpoint) DO UPDATE SET
+             user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth,
+             label = excluded.label, topics = excluded.topics, contact = excluded.contact,
+             last_error = NULL",
+        params![
+            user.id,
+            body.endpoint,
+            body.keys.p256dh,
+            body.keys.auth,
+            label,
+            push::topics_to_text(&topics),
+            contact,
+            now()
+        ],
+    )?;
+    let id: i64 = db.query_row(
+        "SELECT id FROM push_subscriptions WHERE endpoint = ?1",
+        [&body.endpoint],
+        |row| row.get(0),
+    )?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// Only your own subscriptions can be changed.
+fn own_subscription(db: &Connection, user: &User, id: i64) -> ApiResult<()> {
+    let owner: Option<i64> = db
+        .query_row(
+            "SELECT user_id FROM push_subscriptions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match owner {
+        Some(owner) if owner == user.id => Ok(()),
+        _ => Err(ApiError::NotFound),
+    }
+}
+
+#[derive(Deserialize)]
+struct Topics {
+    topics: Vec<Topic>,
+}
+
+async fn update_push(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<i64>,
+    Json(body): Json<Topics>,
+) -> ApiResult<StatusCode> {
+    let db = state.db();
+    own_subscription(&db, &user, id)?;
+    db.execute(
+        "UPDATE push_subscriptions SET topics = ?1 WHERE id = ?2",
+        params![push::topics_to_text(&body.topics), id],
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_push(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let db = state.db();
+    own_subscription(&db, &user, id)?;
+    db.execute("DELETE FROM push_subscriptions WHERE id = ?1", [id])?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_push(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let db = state.db();
+    own_subscription(&db, &user, id)?;
+    let targets = push::targets(&db, Topic::Problems, Audience::Subscription(id))?;
+    drop(db);
+    push::send(
+        &state,
+        targets,
+        Message {
+            title: "Pact".into(),
+            body: "Notifications work here.".into(),
+            url: "/account".into(),
+            tag: "test".into(),
+        },
+    );
+    Ok(StatusCode::NO_CONTENT)
 }

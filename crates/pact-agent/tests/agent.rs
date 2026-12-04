@@ -223,7 +223,7 @@ fn restarts_continue_the_day_and_report_the_gap() {
     );
     run.fake().showing("game");
     run.minutes(1);
-    run.agent.stop("test");
+    run.agent.stop("test", false);
     let paths = run.paths.clone();
 
     // The state was saved with today's real clock, which is what the agent

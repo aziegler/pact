@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use pact_core::signed_key::VerifyingKey;
-use pact_core::{Counting, Limits, Notice};
+use pact_core::{Counting, EventKind, Limits, Notice};
 
 use crate::files::{Paths, log_to};
 use crate::night::{Night, NightStep};
@@ -91,7 +91,7 @@ impl<P: Platform> Agent<P> {
         let unix = now.timestamp();
         agent.log(&loaded);
         if let Some(problem) = unreadable {
-            agent.event(unix, &problem);
+            agent.problem(unix, &problem);
         }
         if let Some(alive) = agent.state.alive_at
             && unix - alive > REPORTED_GAP
@@ -101,8 +101,15 @@ impl<P: Platform> Agent<P> {
                 local_text(alive),
                 local_text(unix)
             );
-            agent.event(unix, &message);
+            // After a normal stop the gap is the computer being off. Without
+            // one, Pact was killed, or the power went.
+            if agent.state.clean_stop {
+                agent.event(unix, &message);
+            } else {
+                agent.problem(unix, &format!("{message}, without stopping normally"));
+            }
         }
+        agent.state.clean_stop = false;
         agent.event(
             unix,
             &format!("Pact started, rules version {}", agent.store.version()),
@@ -124,7 +131,7 @@ impl<P: Platform> Agent<P> {
                 Ok(settings) => settings,
                 Err(error) => {
                     let unix = Utc::now().timestamp();
-                    self.event(unix, &format!("server settings unreadable: {error}"));
+                    self.problem(unix, &format!("server settings unreadable: {error}"));
                     return;
                 }
             },
@@ -137,7 +144,7 @@ impl<P: Platform> Agent<P> {
             }
             Err(error) => {
                 let unix = Utc::now().timestamp();
-                self.event(unix, &format!("server settings refused: {error}"));
+                self.problem(unix, &format!("server settings refused: {error}"));
             }
         }
     }
@@ -166,7 +173,7 @@ impl<P: Platform> Agent<P> {
     pub fn step(&mut self, now: NaiveDateTime, unix: i64, elapsed: Duration, at: Instant) {
         self.take_incoming(unix);
         if let Some(message) = self.store.guard() {
-            self.event(unix, &message);
+            self.problem(unix, &message);
         }
         self.collect_sync(unix);
 
@@ -204,9 +211,17 @@ impl<P: Platform> Agent<P> {
     }
 
     /// Saves, tells the server why, and waits a little for it to answer.
-    pub fn stop(&mut self, reason: &str) {
+    /// Stops for `reason`, sending a last report. `expected` is for a normal
+    /// shutdown or logout; anything else is worth a look.
+    pub fn stop(&mut self, reason: &str, expected: bool) {
         let unix = Utc::now().timestamp();
-        self.event(unix, &format!("Pact stopped: {reason}"));
+        let message = format!("Pact stopped: {reason}");
+        if expected {
+            self.event(unix, &message);
+        } else {
+            self.problem(unix, &message);
+        }
+        self.state.clean_stop = true;
         self.save(unix);
         if let Some(worker) = &mut self.worker
             && let Some(done) = worker.wait(FINAL_REPORT_TIMEOUT)
@@ -235,7 +250,7 @@ impl<P: Platform> Agent<P> {
             Ok(Offer::NotNewer { offered, current }) => self.log(&format!(
                 "ignored rules version {offered} from {source}: not newer than {current}"
             )),
-            Err(error) => self.event(unix, &format!("rejected rules from {source}: {error}")),
+            Err(error) => self.problem(unix, &format!("rejected rules from {source}: {error}")),
         }
     }
 
@@ -337,7 +352,7 @@ impl<P: Platform> Agent<P> {
                     &format!("{name}: today's limit is used up, so its apps were closed."),
                 );
                 if !failed.is_empty() {
-                    self.event(unix, &format!("could not close: {}", failed.join(", ")));
+                    self.problem(unix, &format!("could not close: {}", failed.join(", ")));
                 }
             }
         }
@@ -365,6 +380,7 @@ impl<P: Platform> Agent<P> {
             .iter()
             .map(|e| ReportEvent {
                 at: e.at,
+                kind: e.kind,
                 message: e.message.clone(),
             })
             .collect();
@@ -372,6 +388,7 @@ impl<P: Platform> Agent<P> {
         if dropped > 0 {
             events.push(ReportEvent {
                 at: unix,
+                kind: EventKind::Problem,
                 message: format!(
                     "{dropped} older events were lost while the server was out of reach"
                 ),
@@ -468,13 +485,22 @@ impl<P: Platform> Agent<P> {
 
     /// Logs and queues for the server.
     fn event(&mut self, unix: i64, message: &str) {
-        self.log(message);
-        self.state.push_event(unix, message);
+        self.record(unix, EventKind::Info, message);
     }
 
-    /// Also shows it to whoever uses the device.
+    /// Like `event`, flagged so the server can alert someone.
+    fn problem(&mut self, unix: i64, message: &str) {
+        self.record(unix, EventKind::Problem, message);
+    }
+
+    fn record(&mut self, unix: i64, kind: EventKind, message: &str) {
+        self.log(message);
+        self.state.push_event(unix, kind, message);
+    }
+
+    /// A budget notice: shown to whoever uses the device, and reported.
     fn tell(&mut self, unix: i64, message: &str) {
-        self.event(unix, message);
+        self.record(unix, EventKind::Limit, message);
         self.platform.notify(message);
     }
 }

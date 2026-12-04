@@ -65,6 +65,10 @@ pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Ap
     finish(request.send().await).await
 }
 
+pub async fn delete(path: &str) -> ApiResult<()> {
+    finish(Request::delete(path).send().await).await
+}
+
 pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> ApiResult<T> {
     let request = Request::put(path)
         .json(body)
@@ -163,6 +167,27 @@ pub struct Event {
     pub device: Option<String>,
     pub at: i64,
     pub message: String,
+    /// info, problem or limit.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// Your notification subscriptions, and the key to subscribe with.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PushInfo {
+    pub public_key: String,
+    pub default_topics: Vec<String>,
+    pub subscriptions: Vec<PushSubscription>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PushSubscription {
+    pub id: i64,
+    pub endpoint: String,
+    pub label: String,
+    pub topics: Vec<String>,
+    pub created_at: i64,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

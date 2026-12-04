@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod push;
 pub mod web;
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,22 +13,36 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pact_core::signed_key::SigningKey;
 use rusqlite::Connection;
 
+use crate::push::Push;
+
 pub use api::router;
 
 pub struct AppState {
     db: Mutex<Connection>,
     /// Signs configs. Removal tokens use a different key that stays offline.
     key: SigningKey,
+    push: Push,
 }
 
 pub type Shared = Arc<AppState>;
 
 impl AppState {
-    pub fn new(db: Connection, key: SigningKey) -> Shared {
-        Arc::new(AppState {
+    pub fn new(db: Connection, key: SigningKey) -> rusqlite::Result<Shared> {
+        AppState::with_delivery(db, key, push::deliver_over_https())
+    }
+
+    /// With notifications going through `deliver`, for tests.
+    pub fn with_delivery(
+        db: Connection,
+        key: SigningKey,
+        deliver: push::Deliver,
+    ) -> rusqlite::Result<Shared> {
+        let push = Push::load_or_create(&db, deliver)?;
+        Ok(Arc::new(AppState {
             db: Mutex::new(db),
             key,
-        })
+            push,
+        }))
     }
 
     /// Queries are short, so one connection behind a lock is plenty for a
@@ -40,6 +55,10 @@ impl AppState {
 
     pub fn key(&self) -> &SigningKey {
         &self.key
+    }
+
+    pub fn push(&self) -> &Push {
+        &self.push
     }
 }
 

@@ -1,0 +1,7 @@
+# The Rust version for this project, here and in CI. Upgrade on purpose:
+# change it, then run the CI checks locally (fmt, clippy, tests).
+[toolchain]
+channel = "1.92.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown", "x86_64-pc-windows-gnu", "x86_64-unknown-linux-musl"]
+profile = "minimal"

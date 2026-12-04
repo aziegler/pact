@@ -10,6 +10,7 @@ axum = "0.8"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 getrandom = "0.4"
+http = "1"
 pact-core = { path = "../pact-core" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -18,6 +19,11 @@ sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower-http = { version = "0.7", features = ["fs", "set-header"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+# Encryption only: the VAPID signature is done here, with p256, which keeps
+# out the many algorithms jwt-simple would bring.
+web-push-native = { version = "0.5", default-features = false }
+p256 = { version = "0.13", features = ["ecdsa"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

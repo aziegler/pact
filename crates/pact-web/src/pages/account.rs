@@ -1,8 +1,11 @@
-//! Changing your password, and for the approver, managing accounts.
+//! Notifications, changing your password, and for the approver, managing
+//! accounts.
 
 use dioxus::prelude::*;
 
-use crate::api::{self, Created, Me};
+use crate::api::{self, Created, Me, PushInfo, PushSubscription};
+use crate::push::{self, Browser, Subscribed};
+use crate::util::when;
 use crate::{Failure, use_me};
 
 #[component]
@@ -11,6 +14,7 @@ pub fn Account() -> Element {
     rsx! {
         h1 { "Account" }
         div { class: "grid",
+            Notifications {}
             ChangePassword {}
             if me.is_approver() {
                 Users {}
@@ -120,6 +124,230 @@ fn Users() -> Element {
             }
             if let Some((ok, text)) = message() {
                 p { class: if ok { "success" } else { "error" }, "{text}" }
+            }
+        }
+    }
+}
+
+/// What each topic means to whoever reads it.
+fn topic_label(topic: &str, approver: bool) -> &'static str {
+    match (topic, approver) {
+        ("problems", _) => "Device problems",
+        ("limits", _) => "Limit warnings",
+        ("requests", true) => "New change requests",
+        ("requests", false) => "Answers to my requests",
+        _ => "Other",
+    }
+}
+
+#[component]
+fn Notifications() -> Element {
+    let me = use_me();
+    let mut info = use_resource(|| async { api::get::<PushInfo>("/api/push").await });
+    let mut browser = use_resource(|| async { push::status().await });
+    let mut message = use_signal(|| None::<(bool, String)>);
+    let mut busy = use_signal(|| false);
+
+    let (info_now, browser_now) = match (&*info.read(), &*browser.read()) {
+        (Some(Ok(info)), Some(browser)) => (info.clone(), browser.clone()),
+        (Some(Err(error)), _) => return rsx! { Failure { error: error.clone() } },
+        _ => {
+            return rsx! { section { class: "card", h2 { "Notifications" } p { class: "loading", "Loading…" } } };
+        }
+    };
+    let here = match &browser_now {
+        Browser::Ready {
+            endpoint: Some(endpoint),
+        } => info_now
+            .subscriptions
+            .iter()
+            .find(|s| &s.endpoint == endpoint)
+            .map(|s| s.id),
+        _ => None,
+    };
+
+    // Straight from the click, so the browser shows its question.
+    let key = info_now.public_key.clone();
+    let turn_on = move |_| {
+        busy.set(true);
+        message.set(None);
+        let asked = push::subscribe(&key);
+        spawn(async move {
+            let outcome = asked.join::<Subscribed>().await;
+            let result = match outcome {
+                Ok(Subscribed { subscription: Some(mut subscription), label, .. }) => {
+                    subscription["label"] = label.unwrap_or_default().into();
+                    api::post::<_, Created>("/api/push", &subscription)
+                        .await
+                        .map(|_| "Notifications are on for this browser.".to_owned())
+                        .map_err(|e| e.to_string())
+                }
+                Ok(Subscribed { error: Some(error), .. }) => Err(match error.as_str() {
+                    "blocked" => "The browser blocks notifications for this site. Allow them in its site settings, then try again.".into(),
+                    "dismissed" => "The browser's question was closed without an answer. Try again.".into(),
+                    other => format!("The browser refused: {other}"),
+                }),
+                Ok(_) => Err("The browser didn't subscribe.".into()),
+                Err(e) => Err(format!("The browser refused: {e}")),
+            };
+            message.set(Some(match result {
+                Ok(text) => (true, text),
+                Err(text) => (false, text),
+            }));
+            busy.set(false);
+            info.restart();
+            browser.restart();
+        });
+    };
+
+    let status = match (&browser_now, here) {
+        (Browser::Ready { .. }, Some(id)) => rsx! {
+            p { class: "success", "On for this browser." }
+            div { class: "buttons",
+                button {
+                    disabled: busy(),
+                    onclick: move |_| async move {
+                        let result = api::post::<_, ()>(&format!("/api/push/{id}/test"), &()).await;
+                        message.set(Some(match result {
+                            Ok(()) => (true, "Sent. It should show up in a few seconds.".into()),
+                            Err(e) => (false, e.to_string()),
+                        }));
+                    },
+                    "Send a test"
+                }
+                button {
+                    class: "danger",
+                    disabled: busy(),
+                    onclick: move |_| async move {
+                        busy.set(true);
+                        push::unsubscribe().await;
+                        let result = api::delete(&format!("/api/push/{id}")).await;
+                        message.set(result.err().map(|e| (false, e.to_string())));
+                        busy.set(false);
+                        info.restart();
+                        browser.restart();
+                    },
+                    "Turn off here"
+                }
+            }
+        },
+        (Browser::Ready { .. }, None) => rsx! {
+            p { class: "muted", "Get a notification on this browser or phone, even with the page closed." }
+            button { class: "primary", disabled: busy(), onclick: turn_on, "Turn on for this browser" }
+        },
+        (Browser::Blocked, _) => rsx! {
+            p { class: "error", "This browser blocks notifications from this site. Allow them in its site settings, then reload the page." }
+        },
+        (Browser::Install, _) => rsx! {
+            p { class: "muted",
+                "On iPhone and iPad, notifications need Pact on the Home Screen: tap Share, then Add to Home Screen, then open Pact from there and come back to this page."
+            }
+        },
+        (Browser::Insecure, _) => rsx! {
+            p { class: "muted", "Notifications need the dashboard to be opened over https." }
+        },
+        (Browser::Unsupported, _) => rsx! {
+            p { class: "muted", "This browser can't receive notifications." }
+        },
+    };
+
+    rsx! {
+        section { class: "card",
+            h2 { "Notifications" }
+            {status}
+            if let Some((ok, text)) = message() {
+                p { class: if ok { "success" } else { "error" }, "{text}" }
+            }
+            if !info_now.subscriptions.is_empty() {
+                h3 { "Where you get them" }
+                ul { class: "plain subscriptions",
+                    for subscription in info_now.subscriptions.clone() {
+                        SubscriptionRow {
+                            key: "{subscription.id}",
+                            subscription: subscription.clone(),
+                            here: here == Some(subscription.id),
+                            approver: me.is_approver(),
+                            on_change: move |_| info.restart(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn SubscriptionRow(
+    subscription: PushSubscription,
+    here: bool,
+    approver: bool,
+    on_change: EventHandler<()>,
+) -> Element {
+    let id = subscription.id;
+    let mut error = use_signal(|| None::<String>);
+    let topics = ["problems", "limits", "requests"];
+    let label = if subscription.label.is_empty() {
+        "A browser".to_owned()
+    } else {
+        subscription.label.clone()
+    };
+    rsx! {
+        li {
+            div { class: "device",
+                span { class: "name", "{label}" }
+                if here {
+                    span { class: "chip ok", "this browser" }
+                }
+                span { class: "muted", "since {when(subscription.created_at)}" }
+                if !here {
+                    button {
+                        class: "link danger",
+                        onclick: move |_| async move {
+                            match api::delete(&format!("/api/push/{id}")).await {
+                                Ok(()) => on_change.call(()),
+                                Err(e) => error.set(Some(e.to_string())),
+                            }
+                        },
+                        "Remove"
+                    }
+                }
+            }
+            div { class: "topics",
+                for topic in topics {
+                    label { class: "check", key: "{topic}",
+                        input {
+                            r#type: "checkbox",
+                            checked: subscription.topics.iter().any(|t| t == topic),
+                            onchange: {
+                                let current = subscription.topics.clone();
+                                move |e: FormEvent| {
+                                    let mut chosen: Vec<String> = current
+                                        .iter()
+                                        .filter(|t| t.as_str() != topic)
+                                        .cloned()
+                                        .collect();
+                                    if e.checked() {
+                                        chosen.push(topic.to_owned());
+                                    }
+                                    async move {
+                                        let body = serde_json::json!({ "topics": chosen });
+                                        match api::put::<_, ()>(&format!("/api/push/{id}"), &body).await {
+                                            Ok(()) => on_change.call(()),
+                                            Err(e) => error.set(Some(e.to_string())),
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                        "{topic_label(topic, approver)}"
+                    }
+                }
+            }
+            if let Some(reason) = subscription.last_error.clone() {
+                p { class: "error", "Last notification failed: {reason}" }
+            }
+            if let Some(text) = error() {
+                p { class: "error", "{text}" }
             }
         }
     }

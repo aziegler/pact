@@ -175,17 +175,34 @@ fn run() -> Result<(), String> {
         agent.tick();
         let received = signal.load(Ordering::Relaxed);
         if received != 0 {
-            let reason = match received as i32 {
-                signal_hook::consts::SIGINT => "interrupted in its terminal".to_owned(),
-                signal_hook::consts::SIGTERM => {
-                    "asked to stop (systemctl stop, logout or shutdown)".to_owned()
-                }
-                other => format!("signal {other}"),
+            let (reason, expected) = match received as i32 {
+                signal_hook::consts::SIGINT => ("interrupted in its terminal".to_owned(), false),
+                signal_hook::consts::SIGTERM => why_terminated(),
+                other => (format!("signal {other}"), false),
             };
-            agent.stop(&reason);
+            agent.stop(&reason, expected);
             return Ok(());
         }
         std::thread::sleep(TICK);
+    }
+}
+
+/// Why systemd sent SIGTERM: the computer shutting down or the session
+/// ending are normal; otherwise someone stopped Pact.
+fn why_terminated() -> (String, bool) {
+    let stopping = |args: &[&str]| {
+        std::process::Command::new("systemctl")
+            .args(args)
+            .arg("is-system-running")
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "stopping")
+    };
+    if stopping(&[]) {
+        ("the computer is shutting down".to_owned(), true)
+    } else if stopping(&["--user"]) {
+        ("the session is ending".to_owned(), true)
+    } else {
+        ("asked to stop (systemctl stop or kill)".to_owned(), false)
     }
 }
 
