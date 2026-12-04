@@ -2557,6 +2557,7 @@ name = "pact-windows"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "pact-agent",
  "pact-core",
  "serde_json",
  "windows",

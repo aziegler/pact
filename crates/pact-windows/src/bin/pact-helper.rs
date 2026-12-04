@@ -1,5 +1,6 @@
 //! Runs inside the logged-in user's session, because only a process there can
-//! lock that session. The service restarts it if it's closed.
+//! lock that session: it tells the service what's on screen, and warns and
+//! locks at night. The service restarts it if it's closed.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -21,7 +22,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use pact_core::{Config, Warning, WarningTracker};
-    use pact_windows::{SAMPLE_PIPE, Sample, active_config_path, load_config, log_to, wide};
+    use pact_windows::{SAMPLE_PIPE, Sample, device_name, load_config, log_to, paths, wide};
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows::Win32::System::Shutdown::LockWorkStation;
@@ -44,6 +45,7 @@ mod imp {
         wait_to_be_the_only_helper();
 
         let mut config: Option<Config> = None;
+        let mut device: Option<String> = None;
         let mut last_reload: Option<Instant> = None;
         let mut last_lock: Option<Instant> = None;
         let mut tracker = WarningTracker::default();
@@ -56,12 +58,18 @@ mod imp {
             if last_reload.is_none_or(|at| at.elapsed() >= CONFIG_RELOAD) {
                 last_reload = Some(Instant::now());
                 reload(&mut config, &mut reported_error);
+                // Kept if the file can't be read for a moment.
+                if let Some(name) = device_name() {
+                    device = Some(name);
+                }
             }
 
             if let Some(config) = &config {
+                // Only the night windows meant for this PC.
+                let night = config.night.for_device(device.as_deref());
                 let now = chrono::Local::now().naive_local();
-                if config.night.is_night(now) {
-                    let every = Duration::from_secs(u64::from(config.night.relock_seconds));
+                if night.is_night(now) {
+                    let every = Duration::from_secs(u64::from(night.relock_seconds.max(1)));
                     if last_lock.is_none_or(|at| at.elapsed() >= every) {
                         last_lock = Some(Instant::now());
                         lock();
@@ -69,7 +77,7 @@ mod imp {
                 } else {
                     // The next night should lock straight away.
                     last_lock = None;
-                    if let Some(warning) = tracker.poll(&config.night, now) {
+                    if let Some(warning) = tracker.poll(&night, now) {
                         show_warning(warning);
                     }
                 }
@@ -173,7 +181,7 @@ mod imp {
     /// Keeps the last good config if the file is missing or invalid, and never
     /// moves to a lower version.
     fn reload(config: &mut Option<Config>, reported_error: &mut Option<String>) {
-        match load_config(&active_config_path()) {
+        match load_config(&paths().active_config()) {
             Ok(loaded) => {
                 *reported_error = None;
                 if config.as_ref().is_none_or(|c| loaded.version >= c.version) {

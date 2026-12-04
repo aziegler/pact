@@ -1,11 +1,14 @@
 # Pact
 
-A shared, opt-in screen-time tool. On Windows it currently has:
+A shared, opt-in screen-time tool, for Windows and Linux PCs:
 
 - **Night mode:** at the agreed hours the PC warns, then locks, and keeps
   locking until morning.
-- **Daily budgets:** groups of apps share a daily allowance, with warnings, a
-  grace period, and then the apps are closed for the rest of the day.
+- **Daily budgets:** groups of apps share a daily allowance across devices,
+  with warnings, a grace period, and then the apps are closed for the rest of
+  the day.
+- **A shared dashboard:** rules are changed there (he proposes, you approve),
+  and every device reports its usage and anything unusual.
 
 It's meant to make impulsive bypassing hard, not to be tamper-proof.
 
@@ -17,9 +20,9 @@ It's meant to make impulsive bypassing hard, not to be tamper-proof.
 | `pact-agent` | every device | The shared agent: rules from the server or a file, counting, warnings, closing apps, night locks, reports |
 | `pact-linux` | a Linux desktop, as the user | `pact-agent` for X11: window in front, idle time, closing, notifications, locking |
 | `pact-admin` | the approver's machine | Holds the private key, signs configs and removal tokens |
-| `pact-service.exe` | the PC, as SYSTEM | Keeps helpers alive, guards the config, carries out removal |
-| `pact-helper.exe` | the PC, in each logged-in session | Warns and locks |
-| `pact-setup.exe` | the PC, as administrator | Installs, applies configs, removes, shows status |
+| `pact-service.exe` | the PC, as SYSTEM | Runs `pact-agent`; keeps helpers alive, carries out removal |
+| `pact-helper.exe` | the PC, in each logged-in session | Says what's on screen; warns and locks at night |
+| `pact-setup.exe` | the PC, as administrator | Installs and enrolls, applies configs, removes, shows status |
 | `pact-server` | the VPS | Accounts, rules, requests, device reports; signs configs |
 | `pact-web` | the browser | The dashboard, in Rust (Dioxus), served by `pact-server` |
 
@@ -44,25 +47,39 @@ reinstalling. Never copy `pact.key` to the PC.
 A night window can name the devices it applies to, such as
 `"devices": ["Gaming PC"]` (the names on the dashboard's Devices page).
 Without that list it applies to every device. A device takes its name from the
-server; until it knows it, it applies every window. The Windows programs
-currently in `dist/` refuse configs with a device list, and keep the last one
-they accepted.
+server; until it knows it, it applies every window.
 
-Set the agreed hours in a copy of `examples/night.json`, then on your machine:
+### Windows
+
+Add the PC on the dashboard's Devices page and copy its token. Copy
+`pact-service.exe`, `pact-helper.exe` and `pact-setup.exe` (from `dist/`, or
+the `pact-devices` download of a CI run) to the PC. In a terminal opened as
+administrator, in that folder:
+
+```bat
+pact-setup install https://pact.example.org <device token>
+pact-setup status
+```
+
+It checks the token, installs the service, and waits for the rules from the
+server. From then on, rules change on the dashboard. To move the PC to another
+server or token: `pact-setup enroll <server> <token>`.
+
+**Without a server**, sign rules on your machine from a copy of
+`examples/night.json`:
 
 ```sh
 cargo run -p pact-admin -- sign keys/pact.key night.json night.signed.json
 ```
 
-Copy `dist/` and the signed file to the PC. In a terminal opened as administrator:
+then `pact-setup install night.signed.json`. To change them, increase
+`version`, sign again, and run `pact-setup apply night.signed.json`. An older
+or unsigned config is refused.
 
-```bat
-pact-setup install night.signed.json
-pact-setup status
-```
-
-**To change the schedule,** increase `version`, sign again, and run
-`pact-setup apply night.signed.json`. An older or unsigned config is refused.
+On the PC, `C:\ProgramData\Pact` holds the rules (`active.signed.json`), the
+server settings (`agent.json`, readable only by administrators: it holds the
+device token), today's usage and unsent reports (`state.json`), and the log
+(`agent.log`).
 
 ## Daily budgets
 
@@ -96,8 +113,9 @@ How it behaves:
   Programs merely running in the background aren't recorded.
 - Once the limit plus grace is used, the group's apps are closed, and closed
   again whenever they're relaunched that day.
-- Today's totals are in `C:\ProgramData\Pact\usage.json`, and each finished day
-  is added to `history.jsonl` in the same folder. `pact-setup status` shows them.
+- Today's totals are in `state.json` in Pact's folder, until the server has
+  them; the server keeps the history. `pact-setup status` (Windows) and
+  `pact-linux status` show them.
 - Windows and Pact programs, such as `explorer.exe`, can't be put in a group.
 
 Check the program names in Task Manager before relying on them. The ones in the
@@ -312,8 +330,10 @@ Wayland isn't supported: only programs running through XWayland would be seen.
 
 ## Test plan
 
-**None of the Windows behaviour has been run yet.** Only the core logic has
-automated tests, so use a test PC rather than his, and work through this list.
+**None of the Windows behaviour has been run yet.** The shared agent has
+automated tests, including against a real server, but the Windows parts
+(service, helpers, pipe, locking, protections) can only be tried on Windows.
+Use a test PC rather than his, and work through this list.
 
 Prepare first, because night mode can get in your way:
 
@@ -325,7 +345,7 @@ Prepare first, because night mode can get in your way:
 
 | # | Do this | Expect |
 |---|---|---|
-| 1 | `pact-setup install` then `status` | Service running, config loaded, log shows "started helper" |
+| 1 | `pact-setup install <server> <token>` then `status` | Service running, rules from the server, "started helper" in the log; the dashboard shows the PC reporting within a minute |
 | 2 | Look at Settings > Apps | No Pact entry |
 | 3 | End `pact-helper.exe` in Task Manager | Comes back within seconds |
 | 4 | End `pact-service.exe` from an elevated Task Manager | Comes back within about 5 seconds, and exactly one helper is acting |
@@ -339,17 +359,19 @@ Prepare first, because night mode can get in your way:
 | 12 | Log out and back in | New helper starts (a known risk: exit code `0xc0000142` in the log) |
 | 13 | Sleep, then wake after the start time | Locks within about a minute |
 | 14 | Pass the end time | Stops locking |
-| 15 | Edit `active.signed.json` by hand | Service log says it was restored |
+| 15 | Edit `active.signed.json` by hand | `agent.log` says it was restored; a problem on the dashboard |
 | 16 | `apply` a config signed by a different key, then an older version | Both refused |
 | 17 | Non-English Windows, if relevant: repeat 1 | Install succeeds |
 | 18 | `pact-setup remove` with an expired token, then a valid one | First refused; second removes the service and both folders |
-| 19 | Reinstall, then use the manual removal steps above | All commands succeed |
+| 19 | Reinstall, then use the manual removal steps above | All commands succeed; the dashboard shows "Pact stopped: the service was stopped" as a problem |
 
 ### Budget tests
 
 Apply a config based on `examples/budgets.json`, with a higher `version` than
 the installed one and night mode set well away from now. The `Test` group gives
 Notepad 3 minutes, warnings at 2 and 1 minutes left, and 1 minute of grace.
+
+Save these rules on the dashboard; the PC takes them within a minute.
 
 | # | Do this | Expect |
 |---|---|---|
@@ -360,19 +382,26 @@ Notepad 3 minutes, warnings at 2 and 1 minutes left, and 1 minute of grace.
 | B5 | Use it for one more minute | Notepad closes, with a message |
 | B6 | Open Notepad again | Closes within a few seconds; at most one message a minute |
 | B7 | Restart the PC and open Notepad | Still closes: totals survive a restart |
-| B8 | Use the real game for its group | Counted, and check it can be closed: anti-cheat software may block it, which shows as "could not close" in the service log |
-| B9 | Wait past `day_starts`, or set it to a few minutes from now in a new version | Notepad works again, and `history.jsonl` has the previous day |
-| B10 | Change the clock to tomorrow | Budget resets (a known limit until the server exists) |
+| B8 | Use the real game for its group | Counted, and check it can be closed: anti-cheat software may block it, which shows as "could not close" on the dashboard |
+| B9 | Wait past `day_starts`, or set it to a few minutes from now in a new version | Notepad works again, and History on the dashboard has the previous day |
+| B10 | Change the clock to tomorrow | Budget resets, and the dashboard shows "clock off" as a problem |
+
+### Server tests
+
+| # | Do this | Expect |
+|---|---|---|
+| S1 | Change a limit on the dashboard | `status` shows the new version within a minute |
+| S2 | Use the Test group's app on the PC and on your Linux PC | Both count against one shared budget |
+| S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |
+| S4 | Shut the PC down and start it again | Today shows "Pact stopped: Windows is shutting down" as info, not a problem |
+| S5 | Unplug the network for a few minutes of use, then plug it back | The usage and events arrive afterwards |
 
 ## Known limits
 
-- The Windows programs in `dist/` don't talk to the server yet. They move
-  onto `pact-agent` next, after the first Windows test.
-
 - **Clock:** the schedule follows the PC's clock, so changing the time avoids it.
-  Checking against the server comes with the server milestone.
-- **Reporting:** events only go to `service.log` for now. Nothing is sent anywhere,
-  so tampering isn't visible remotely until the server exists.
+  The server notices a clock more than 5 minutes off and shows it as a problem.
+- **Going quiet:** a device that stops reporting isn't flagged yet, because a
+  switched-off PC looks the same.
 - **Old configs:** an administrator can restore an older signed config while the
   service is stopped, because the highest version isn't stored separately yet.
 - **Removal tokens:** expiry uses the PC's clock, so a saved token could be reused
@@ -381,8 +410,9 @@ Notepad 3 minutes, warnings at 2 and 1 minutes left, and 1 minute of grace.
 - **Websites:** budgets only see programs, so YouTube or Crunchyroll in a browser
   count as the browser. That needs the browser extension.
 - **Usage file:** an administrator can reset today's totals by editing
-  `usage.json` while the service is stopped. While it runs, the service's own
-  count wins.
+  `state.json` while the service is stopped. The server keeps the highest count
+  it has seen and shows the drop as a problem, but the PC goes on from the
+  reset count, so that day's time is regained on that PC.
 - **Reporting from helpers:** any program in his session could send false
   "on screen" reports to the service. It takes deliberate effort, and the
   `running` counting mode doesn't depend on reports at all.

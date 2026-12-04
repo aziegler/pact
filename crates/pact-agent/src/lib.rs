@@ -9,6 +9,7 @@ pub mod files;
 pub mod night;
 pub mod platform;
 pub mod state;
+pub mod status;
 pub mod store;
 pub mod sync;
 
@@ -16,4 +17,5 @@ pub use agent::{Agent, Options};
 pub use files::{Paths, log_to, write_atomic};
 pub use platform::{Platform, Process, Sample};
 pub use state::State;
+pub use status::status_text;
 pub use sync::Settings;

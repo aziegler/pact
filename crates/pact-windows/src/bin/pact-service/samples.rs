@@ -41,18 +41,15 @@ pub struct Received {
 /// The latest sample from each session.
 pub type Samples = Arc<Mutex<HashMap<u32, Received>>>;
 
-/// Programs on screen in some session where someone has been active within
-/// `idle_limit`.
-pub fn foreground_programs(samples: &Samples, idle_limit: Duration) -> Vec<String> {
+/// The latest sample from each session whose helper reported recently.
+pub fn fresh(samples: &Samples) -> Vec<Sample> {
     let samples = samples
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     samples
         .values()
         .filter(|received| received.at.elapsed() < FRESH)
-        .filter(|received| Duration::from_secs(received.sample.idle_seconds) < idle_limit)
-        .map(|received| received.sample.foreground_exe.clone())
-        .filter(|exe| !exe.is_empty())
+        .map(|received| received.sample.clone())
         .collect()
 }
 

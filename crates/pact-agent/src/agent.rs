@@ -28,9 +28,12 @@ const REPORTED_GAP: i64 = 3 * 60;
 const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub struct Options {
-    /// Off on Windows, where a helper in each session locks it.
+    /// Off on Windows, where a helper in each session warns and locks.
     pub enforce_night: bool,
     pub sync_every: Duration,
+    /// How often `agent.json` is read again, so enrolling takes effect
+    /// without a restart.
+    pub settings_every: Duration,
     /// Also print log lines, when running in a terminal.
     pub echo: bool,
 }
@@ -40,6 +43,7 @@ impl Default for Options {
         Options {
             enforce_night: true,
             sync_every: Duration::from_secs(60),
+            settings_every: Duration::from_secs(10),
             echo: false,
         }
     }
@@ -54,6 +58,11 @@ pub struct Agent<P: Platform> {
     night: Night,
     server: Option<Server>,
     worker: Option<Worker>,
+    /// `agent.json` as last read, to notice when it changes.
+    settings_text: Option<String>,
+    settings_checked: Instant,
+    /// Whether it was night at the previous step.
+    was_night: bool,
     sync_error: Option<String>,
     last_sync: Option<Instant>,
     /// Time not yet counted because it's less than a whole second.
@@ -81,6 +90,9 @@ impl<P: Platform> Agent<P> {
             night: Night::default(),
             server: None,
             worker: None,
+            settings_text: None,
+            settings_checked: Instant::now(),
+            was_night: false,
             sync_error: None,
             last_sync: None,
             carry: Duration::ZERO,
@@ -122,12 +134,13 @@ impl<P: Platform> Agent<P> {
 
     /// Reads `agent.json` and starts syncing if it names a server.
     fn connect(&mut self) {
-        let settings = match fs::read_to_string(self.paths.settings()) {
-            Err(_) => {
+        self.settings_text = fs::read_to_string(self.paths.settings()).ok();
+        let settings = match &self.settings_text {
+            None => {
                 self.log("no server set up: working offline");
                 return;
             }
-            Ok(text) => match serde_json::from_str::<Settings>(&text) {
+            Some(text) => match serde_json::from_str::<Settings>(text) {
                 Ok(settings) => settings,
                 Err(error) => {
                     let unix = Utc::now().timestamp();
@@ -169,8 +182,34 @@ impl<P: Platform> Agent<P> {
         self.step(now.naive_local(), now.timestamp(), elapsed, Instant::now());
     }
 
+    /// Starts again with the server settings if `agent.json` changed, such as
+    /// after enrolling with another server or token.
+    fn reconnect_if_changed(&mut self, unix: i64, at: Instant) {
+        if at.saturating_duration_since(self.settings_checked) < self.options.settings_every {
+            return;
+        }
+        self.settings_checked = at;
+        let text = fs::read_to_string(self.paths.settings()).ok();
+        if text == self.settings_text {
+            return;
+        }
+        // A round under way finishes with the old server; its answer is
+        // dropped with the worker.
+        self.worker = None;
+        self.server = None;
+        self.sync_error = None;
+        self.last_sync = None;
+        self.connect();
+        let now_using = match &self.server {
+            Some(_) => "server settings changed: reporting to the new server",
+            None => "server settings changed: no longer reporting",
+        };
+        self.event(unix, now_using);
+    }
+
     /// One round at a given time, `elapsed` after the previous one.
     pub fn step(&mut self, now: NaiveDateTime, unix: i64, elapsed: Duration, at: Instant) {
+        self.reconnect_if_changed(unix, at);
         self.take_incoming(unix);
         if let Some(message) = self.store.guard() {
             self.problem(unix, &message);
@@ -191,13 +230,15 @@ impl<P: Platform> Agent<P> {
 
         if self.options.enforce_night
             && let Some(schedule) = schedule
+            && let NightStep::Warned(text) = self.night.tick(&schedule, now, at, &mut self.platform)
         {
-            match self.night.tick(&schedule, now, at, &mut self.platform) {
-                NightStep::Started => self.event(unix, "night mode: screen locked"),
-                NightStep::Warned(text) => self.log(&text),
-                NightStep::Nothing => {}
-            }
+            self.log(&text);
         }
+        // Reported here whoever locks: this agent, or Windows' helpers.
+        if night && !self.was_night {
+            self.event(unix, "night mode: screen locked");
+        }
+        self.was_night = night;
 
         if at.saturating_duration_since(self.last_save) >= SAVE_EVERY {
             self.save(unix);

@@ -15,8 +15,6 @@ pub struct Night {
 
 pub enum NightStep {
     Nothing,
-    /// The first lock of this night.
-    Started,
     Warned(String),
 }
 
@@ -30,7 +28,6 @@ impl Night {
     ) -> NightStep {
         if schedule.is_night(now) {
             let every = Duration::from_secs(u64::from(schedule.relock_seconds.max(1)));
-            let first = self.last_lock.is_none();
             if self
                 .last_lock
                 .is_none_or(|last| at.saturating_duration_since(last) >= every)
@@ -38,11 +35,7 @@ impl Night {
                 self.last_lock = Some(at);
                 platform.lock();
             }
-            return if first {
-                NightStep::Started
-            } else {
-                NightStep::Nothing
-            };
+            return NightStep::Nothing;
         }
         // The next night should lock straight away.
         self.last_lock = None;

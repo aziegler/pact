@@ -212,6 +212,41 @@ fn night_locks_repeatedly_warns_before_and_pauses_counting() {
 }
 
 #[test]
+fn without_enforcing_night_it_still_reports_it_and_pauses_counting() {
+    // As on Windows, where the helpers warn and lock.
+    let key = generate_key().unwrap();
+    let mut night = games(60, 0);
+    night["night"]["windows"] = json!([{
+        "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], "start": "22:00", "end": "06:00"
+    }]);
+    let paths = Paths::new(temp_dir("night-elsewhere"));
+    fs::write(paths.active_config(), signed(&key, rules(night), 1)).unwrap();
+    let options = Options {
+        enforce_night: false,
+        ..Options::default()
+    };
+    let agent = Agent::start(Fake::default(), paths.clone(), key.verifying_key(), options);
+    let mut run = Run {
+        agent,
+        paths,
+        now: at(5, 21, 58),
+        instant: Instant::now(),
+    };
+    run.fake().showing("game.exe");
+    run.minutes(4);
+    assert_eq!(run.fake().locks, 0);
+    assert!(run.fake().notices.is_empty());
+    // Counted up to 21:59:59, then paused.
+    assert_eq!(run.used("Games"), 2 * 60 - 1);
+    let nights = run
+        .events()
+        .iter()
+        .filter(|e| *e == "night mode: screen locked")
+        .count();
+    assert_eq!(nights, 1);
+}
+
+#[test]
 fn restarts_continue_the_day_and_report_the_gap() {
     let key = generate_key().unwrap();
     let start = at(5, 14, 0);

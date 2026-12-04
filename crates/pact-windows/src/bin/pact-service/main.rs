@@ -1,15 +1,16 @@
-//! The always-on part, running as SYSTEM. It keeps a helper alive in every
-//! logged-in session, guards the active config, counts time against the daily
-//! budgets and carries out signed removal.
+//! The always-on part, running as SYSTEM. It runs the shared agent (rules
+//! from the server, counting, warnings, closing apps, reports), keeps a helper
+//! alive in every logged-in session to lock it at night, and carries out
+//! signed removal.
 
 #[cfg(windows)]
-mod samples;
+mod platform;
 #[cfg(windows)]
-mod usage;
+mod samples;
 
 #[cfg(windows)]
 fn log(message: &str) {
-    pact_windows::log_to(&pact_windows::service_log_path(), message);
+    pact_windows::log_to(&pact_windows::paths().log(), message);
 }
 
 #[cfg(not(windows))]
@@ -28,29 +29,26 @@ mod imp {
     use std::ffi::{OsString, c_void};
     use std::fs;
     use std::os::windows::process::CommandExt;
+    use std::sync::Arc;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
-    use std::sync::Arc;
-
-    use pact_core::{Config, Limits, verify_removal};
+    use pact_agent::{Agent, Options};
+    use pact_core::verify_removal;
     use pact_windows::{
-        HELPER_EXE, SERVICE_NAME, active_config_path, data_dir, incoming_config_path, load_config,
-        program_dir, public_key, removal_token_path, wide, write_atomic,
+        HELPER_EXE, SERVICE_NAME, data_dir, paths, program_dir, public_key, removal_token_path,
+        wide,
     };
 
     use crate::log;
+    use crate::platform::{Windows, active_sessions};
     use crate::samples::{self, Samples};
-    use crate::usage::Usage;
     use windows::Win32::Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TokenPrimary,
     };
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-    use windows::Win32::System::RemoteDesktop::{
-        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW,
-        WTSFreeMemory, WTSQueryUserToken,
-    };
+    use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
     use windows::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess, PROCESS_INFORMATION,
         STARTUPINFOW, TerminateProcess, WaitForSingleObject,
@@ -64,10 +62,12 @@ mod imp {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service_dispatcher};
 
-    const TICK: Duration = Duration::from_secs(2);
+    const TICK: Duration = Duration::from_secs(1);
     const MAX_BACKOFF: Duration = Duration::from_secs(60);
     /// A helper that lived at least this long didn't fail on startup.
     const HEALTHY_RUN: Duration = Duration::from_secs(30);
+    /// What stopping may take: the last report to the server.
+    const STOP_HINT: Duration = Duration::from_secs(15);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     define_windows_service!(ffi_service_main, service_main);
@@ -90,7 +90,8 @@ mod imp {
         Shutdown,
     }
 
-    fn run() -> windows_service::Result<()> {
+    fn run() -> Result<(), String> {
+        let key = public_key()?;
         let (sender, receiver) = mpsc::channel();
         let status =
             service_control_handler::register(SERVICE_NAME, move |control| match control {
@@ -104,54 +105,100 @@ mod imp {
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
                 _ => ServiceControlHandlerResult::NotImplemented,
-            })?;
-
-        let report = |state, accepted| {
-            status.set_service_status(ServiceStatus {
-                service_type: ServiceType::OWN_PROCESS,
-                current_state: state,
-                controls_accepted: accepted,
-                exit_code: ServiceExitCode::Win32(0),
-                checkpoint: 0,
-                wait_hint: Duration::default(),
-                process_id: None,
             })
+            .map_err(|e| e.to_string())?;
+
+        let report = |state, accepted, wait_hint| {
+            status
+                .set_service_status(ServiceStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: state,
+                    controls_accepted: accepted,
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 0,
+                    wait_hint,
+                    process_id: None,
+                })
+                .map_err(|e| e.to_string())
         };
         report(
             ServiceState::Running,
             ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            Duration::ZERO,
         )?;
-        log("service started");
 
-        let mut agent = Agent::new();
-        samples::serve(Arc::clone(&agent.samples));
+        let paths = paths();
+        let _ = fs::create_dir_all(&paths.dir);
+        let samples = Samples::default();
+        samples::serve(Arc::clone(&samples));
+        let options = Options {
+            // The helpers warn and lock, in each session.
+            enforce_night: false,
+            ..Options::default()
+        };
+        let mut agent = Agent::start(Windows::new(samples), paths, key, options);
+        let mut helpers = Helpers::default();
+
         loop {
             match receiver.recv_timeout(TICK) {
                 Ok(Ending::Stop) => {
-                    log("service stopped by a stop request");
-                    agent.usage.save();
-                    agent.terminate_helpers();
+                    report(
+                        ServiceState::StopPending,
+                        ServiceControlAccept::empty(),
+                        STOP_HINT,
+                    )?;
+                    // Administrators can't stop it without first changing
+                    // its permissions, so this is deliberate.
+                    agent.stop("the service was stopped", false);
+                    helpers.terminate();
                     break;
                 }
                 Ok(Ending::Shutdown) => {
-                    log("PC shutting down");
-                    agent.usage.save();
+                    report(
+                        ServiceState::StopPending,
+                        ServiceControlAccept::empty(),
+                        STOP_HINT,
+                    )?;
+                    agent.stop("Windows is shutting down", true);
                     break;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if agent.removal_requested() {
-                agent.terminate_helpers();
+            if removal_requested(&key) {
+                agent.stop("removed with a signed removal token", true);
+                helpers.terminate();
                 uninstall();
                 break;
             }
-            agent.guard_config();
-            agent.supervise_helpers();
-            agent.track_usage();
+            helpers.supervise();
+            agent.tick();
         }
 
-        report(ServiceState::Stopped, ServiceControlAccept::empty())
+        report(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            Duration::ZERO,
+        )
+    }
+
+    fn removal_requested(key: &pact_core::signed_key::VerifyingKey) -> bool {
+        let path = removal_token_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return false;
+        };
+        let now = chrono::Utc::now().timestamp();
+        match verify_removal(key, &text, now) {
+            Ok(()) => {
+                log("valid removal token: uninstalling");
+                true
+            }
+            Err(error) => {
+                log(&format!("rejected removal token: {error}"));
+                let _ = fs::remove_file(&path);
+                false
+            }
+        }
     }
 
     struct Helper {
@@ -165,119 +212,15 @@ mod imp {
         backoff: Duration,
     }
 
-    struct Agent {
-        /// The last config that passed verification.
-        config: Option<(Config, String)>,
+    /// The helper in each session, restarted when it ends.
+    #[derive(Default)]
+    struct Helpers {
         helpers: HashMap<u32, Helper>,
         respawn: HashMap<u32, Respawn>,
-        samples: Samples,
-        usage: Usage,
     }
 
-    impl Agent {
-        fn new() -> Self {
-            let path = active_config_path();
-            let config = match (load_config(&path), fs::read_to_string(&path)) {
-                (Ok(config), Ok(text)) => {
-                    log(&format!("loaded config version {}", config.version));
-                    Some((config, text))
-                }
-                (Err(error), _) => {
-                    log(&format!("no valid config at startup: {error}"));
-                    None
-                }
-                (_, Err(error)) => {
-                    log(&format!("no valid config at startup: {error}"));
-                    None
-                }
-            };
-            let limits = config
-                .as_ref()
-                .map(|(config, _)| config.limits.clone())
-                .unwrap_or_default();
-            Agent {
-                config,
-                helpers: HashMap::new(),
-                respawn: HashMap::new(),
-                samples: Samples::default(),
-                usage: Usage::load(&limits),
-            }
-        }
-
-        fn limits(&self) -> Limits {
-            self.config
-                .as_ref()
-                .map(|(config, _)| config.limits.clone())
-                .unwrap_or_default()
-        }
-
-        fn track_usage(&mut self) {
-            let limits = self.limits();
-            let sessions = active_sessions();
-            let now = chrono::Local::now().naive_local();
-            let night = self
-                .config
-                .as_ref()
-                .is_some_and(|(config, _)| config.night.is_night(now));
-            self.usage.tick(&limits, &self.samples, &sessions, night);
-        }
-
-        /// Takes a new config if a valid, newer one was dropped off, and puts
-        /// the known-good one back if the active file was changed or deleted.
-        fn guard_config(&mut self) {
-            let incoming = incoming_config_path();
-            if incoming.exists() {
-                match (load_config(&incoming), fs::read_to_string(&incoming)) {
-                    (Ok(config), Ok(text)) => {
-                        let current = self.config.as_ref().map_or(0, |(c, _)| c.version);
-                        if config.version > current {
-                            log(&format!("applied config version {}", config.version));
-                            self.config = Some((config, text));
-                        } else {
-                            log(&format!(
-                                "ignored config version {}: not newer than {current}",
-                                config.version
-                            ));
-                        }
-                    }
-                    (Err(error), _) => log(&format!("rejected incoming config: {error}")),
-                    (_, Err(error)) => log(&format!("could not read incoming config: {error}")),
-                }
-                let _ = fs::remove_file(&incoming);
-            }
-
-            let Some((_, good_text)) = &self.config else {
-                return;
-            };
-            let path = active_config_path();
-            if fs::read_to_string(&path).ok().as_ref() != Some(good_text) {
-                log("active config was changed or missing: restoring it");
-                if let Err(error) = write_atomic(&path, good_text) {
-                    log(&format!("could not restore the config: {error}"));
-                }
-            }
-        }
-
-        fn removal_requested(&self) -> bool {
-            let path = removal_token_path();
-            let Ok(text) = fs::read_to_string(&path) else {
-                return false;
-            };
-            let now = chrono::Utc::now().timestamp();
-            match verify_removal(&public_key(), &text, now) {
-                Ok(()) => {
-                    log("valid removal token: uninstalling");
-                    true
-                }
-                Err(error) => {
-                    log(&format!("rejected removal token: {error}"));
-                    let _ = fs::remove_file(&path);
-                    false
-                }
-            }
-        }
-
-        fn supervise_helpers(&mut self) {
+    impl Helpers {
+        fn supervise(&mut self) {
             self.helpers.retain(|session, helper| {
                 // SAFETY: `process` stays open until the helper is removed here.
                 let ended = unsafe { WaitForSingleObject(helper.process, 0) } == WAIT_OBJECT_0;
@@ -336,7 +279,7 @@ mod imp {
             }
         }
 
-        fn terminate_helpers(&mut self) {
+        fn terminate(&mut self) {
             for (_, helper) in self.helpers.drain() {
                 // SAFETY: the handle is open and isn't used after this.
                 unsafe {
@@ -345,28 +288,6 @@ mod imp {
                     let _ = CloseHandle(helper.process);
                 }
             }
-        }
-    }
-
-    fn active_sessions() -> Vec<u32> {
-        let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
-        let mut count = 0;
-        // SAFETY: both out pointers are valid. On success `info` points to
-        // `count` entries, which are copied out before being freed.
-        unsafe {
-            if let Err(error) =
-                WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut info, &mut count)
-            {
-                log(&format!("could not list sessions: {error}"));
-                return Vec::new();
-            }
-            let sessions = std::slice::from_raw_parts(info, count as usize)
-                .iter()
-                .filter(|session| session.State == WTSActive)
-                .map(|session| session.SessionId)
-                .collect();
-            WTSFreeMemory(info.cast::<c_void>());
-            sessions
         }
     }
 

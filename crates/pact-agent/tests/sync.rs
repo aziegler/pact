@@ -184,6 +184,37 @@ fn fetches_rules_and_reports_usage_and_events() {
 }
 
 #[test]
+fn enrolling_while_running_takes_effect_without_a_restart() {
+    let server = Server::start();
+    server.call("PUT", "/api/config", Some(rules(60)));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "Late PC"})));
+
+    let paths = Paths::new(temp_dir("late-enroll"));
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        settings_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths.clone(), server.public, options);
+    agent.tick();
+    assert_eq!(agent.rules_version(), 0);
+
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    until(&mut agent, "rules from the new server", |a| {
+        a.rules_version() == 1
+    });
+    until(&mut agent, "the device's name", |a| {
+        a.state().device_name.as_deref() == Some("Late PC")
+    });
+    let log = fs::read_to_string(paths.log()).unwrap();
+    assert!(log.contains("reporting to the new server"), "{log}");
+}
+
+#[test]
 fn a_revoked_device_keeps_its_events_for_later() {
     let server = Server::start();
     server.call("PUT", "/api/config", Some(rules(60)));
