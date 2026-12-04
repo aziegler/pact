@@ -7,8 +7,12 @@ A shared, opt-in screen-time tool, for Windows and Linux PCs:
 - **Daily budgets:** groups of apps share a daily allowance across devices,
   with warnings, a grace period, and then the apps are closed for the rest of
   the day.
-- **A shared dashboard:** rules are changed there (he proposes, you approve),
-  and every device reports its usage and anything unusual.
+- **Rules per person:** each person has their own night windows and
+  budgets, and each device follows its owner's rules.
+- **A shared dashboard:** everyone sees everyone's rules and usage. Rules
+  are changed there (he proposes, you approve), approvers can give
+  **more time** for a day, and every device reports its usage and anything
+  unusual.
 
 It's meant to make impulsive bypassing hard, not to be tamper-proof.
 
@@ -131,9 +135,14 @@ And for all groups:
 How it behaves:
 
 - Time counts once per group, however many of its apps are open.
-- Budgets are shared between devices: with a server, each device counts the
-  others' time for the day too (it hears about it every minute, so the total
-  can run over by about a minute per device in use).
+- Budgets are shared between one person's devices: with a server, each
+  device counts that person's other devices' time for the day too (it hears
+  about it every minute, so the total can run over by about a minute per
+  device in use).
+- **More time:** an approver can add minutes to a group for one day, for
+  anyone including themselves (Today page, "More time…"). Each of that
+  person's devices takes it at its next report, within a minute, and a group
+  that was closed reopens. It's capped at 12 hours per grant.
 - Nothing counts during night mode.
 - Time is also kept per program, for the dashboard: the program in use
   (while someone is active), and programs of groups counted whenever open.
@@ -176,8 +185,13 @@ shell there can read the key and the database. Dashboard accounts are separate.
 
 | Role | Can |
 |---|---|
-| `approver` | Change the config (the server signs it), approve or reject requests, add users, enrol and revoke devices |
-| `member` | See usage, events, devices, configs and requests; propose changes; change their own password |
+| `approver` | Change anyone's rules (the server signs them), give more time, approve or reject requests, add users, enrol, reassign and revoke devices |
+| `member` | See everyone's usage, events, devices, rules and requests; propose changes to their own rules; change their own password |
+
+Rules, devices and requests belong to a person. Rule versions count across
+everyone, so a device given to someone else always gets a newer version and
+takes their rules. A database from before rules were per person gives
+everything to the first approver on its first start.
 
 Set it up on the VPS:
 
@@ -214,11 +228,12 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 
 | Page | Shows |
 |---|---|
-| Today | Minutes per group against its limit, whether each device reports and is up to date, recent events |
+| (top) | With more than one person, a row of names chooses whose rules and usage the pages show |
+| Today | Minutes per group against its limit, with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
 | History | 30 days per group, days over the limit in orange |
-| Rules | Night windows and budget groups. The approver saves (signs a new version); a member sends the change as a request with a note |
-| Requests | Each proposal as a list of what it changes, with Approve and Reject for the approver |
-| Devices | Status; adding a device or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
+| Rules | That person's night windows and budget groups. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
+| Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
+| Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
 | Account | Notifications for this browser, password change; for the approver, people and adding someone |
 
 Pages work on a phone and follow the system's light or dark setting.
@@ -249,14 +264,15 @@ The API, all under `/api`:
 | Endpoint | Who | Does |
 |---|---|---|
 | `POST login`, `POST logout`, `GET me`, `POST me/password` | anyone / logged in | Sessions. Wrong passwords are limited (see below) |
-| `GET users`, `POST users` | approver | Accounts |
-| `GET config`, `PUT config` | logged in / approver | Current rules; saving signs a new version |
-| `GET configs` | logged in | Every version, who made it, and from which request |
-| `GET requests`, `POST requests` | logged in | Proposed changes |
+| `GET users`, `POST users` | logged in / approver | Accounts |
+| `GET config?user=`, `PUT config?user=` | logged in / approver | Someone's rules in force (your own without `user`); saving signs a new version |
+| `GET configs?user=` | logged in | Every version, whose, who made it, and from which request |
+| `GET requests`, `POST requests` | logged in | Proposed changes, each to its author's own rules |
 | `POST requests/{id}/approve`, `…/reject` | approver | Decide; approving signs a new version |
-| `GET devices`, `POST devices`, `POST devices/{id}/pair`, `POST devices/{id}/revoke` | logged in / approver | Adding shows the device token and a pairing code once; `pair` makes a new code |
-| `GET usage?from=&to=`, `GET events?limit=` | logged in | Totals per device, day and group; device events |
-| `GET apps?from=&to=` | logged in | Time per device, day and program |
+| `GET devices`, `POST devices`, `PUT devices/{id}`, `POST devices/{id}/pair`, `POST devices/{id}/revoke` | logged in / approver | Adding (for a `user`) shows the device token and a pairing code once; `PUT` gives it to another person; `pair` makes a new code |
+| `GET usage?from=&to=&user=`, `GET events?limit=&user=` | logged in | Totals per device, day and group; device events |
+| `GET apps?from=&to=&user=` | logged in | Time per device, day and program |
+| `GET extensions?from=&to=&user=`, `POST extensions` | logged in / approver | More time per person, day and group; the person is notified |
 | `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
 | `POST device/pair` | anyone with a code | Trades a pairing code for a new device token, once; at most 10 wrong codes a minute in all |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
@@ -432,7 +448,8 @@ Save these rules on the dashboard; the PC takes them within a minute.
 | # | Do this | Expect |
 |---|---|---|
 | S1 | Change a limit on the dashboard | `status` shows the new version within a minute |
-| S2 | Use the Test group's app on the PC and on your Linux PC | Both count against one shared budget |
+| S2 | Give the PC to yourself on the Devices page, then use the Test group's app on it and on your Linux PC | Both count against your one budget. Give it back to him: it takes his rules within a minute |
+| S2b | On Today, give him "More time…" +15 for the Test group after it closed | The group reopens within a minute, `status` shows "+ 15 more today" |
 | S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |
 | S4 | Shut the PC down and start it again | Today shows "Pact stopped: Windows is shutting down" as info, not a problem |
 | S5 | Unplug the network for a few minutes of use, then plug it back | The usage and events arrive afterwards |

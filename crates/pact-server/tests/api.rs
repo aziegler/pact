@@ -184,7 +184,7 @@ async fn members_cannot_change_rules_users_or_devices() {
     let him = t.login("him").await;
     for (method, path, body) in [
         ("PUT", "/api/config", Some(rules(60))),
-        ("GET", "/api/users", None),
+        ("PUT", "/api/devices/1", Some(json!({"user": 2}))),
         (
             "POST",
             "/api/users",
@@ -212,8 +212,9 @@ async fn approver_config_is_signed_and_versioned() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], 1);
+    // Someone else's rules: versions count across people.
     let (_, body, _) = t
-        .call("PUT", "/api/config", Some(&parent), Some(rules(90)))
+        .call("PUT", "/api/config?user=2", Some(&parent), Some(rules(90)))
         .await;
     assert_eq!(body["version"], 2);
 
@@ -221,11 +222,23 @@ async fn approver_config_is_signed_and_versioned() {
     let (status, body, _) = t.call("GET", "/api/config", Some(&him), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], 2);
+    assert_eq!(body["user"], 2);
     assert_eq!(body["rules"]["limits"]["groups"][0]["daily_minutes"], 90);
+    // Everyone sees everyone's.
+    let (_, body, _) = t.call("GET", "/api/config?user=1", Some(&him), None).await;
+    assert_eq!(body["rules"]["limits"]["groups"][0]["daily_minutes"], 60);
 
     let (_, history, _) = t.call("GET", "/api/configs", Some(&him), None).await;
     assert_eq!(history.as_array().unwrap().len(), 2);
     assert_eq!(history[0]["created_by"], "parent");
+    assert_eq!(history[0]["user"], "him");
+    let (_, history, _) = t.call("GET", "/api/configs?user=1", Some(&him), None).await;
+    assert_eq!(history.as_array().unwrap().len(), 1);
+
+    let (status, _, _) = t
+        .call("PUT", "/api/config?user=9", Some(&parent), Some(rules(90)))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -257,7 +270,7 @@ async fn a_member_request_applies_only_once_approved() {
     let t = Test::new();
     let parent = t.login("parent").await;
     let him = t.login("him").await;
-    t.call("PUT", "/api/config", Some(&parent), Some(rules(60)))
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(60)))
         .await;
 
     let (status, body, _) = t
@@ -277,7 +290,19 @@ async fn a_member_request_applies_only_once_approved() {
     let (_, requests, _) = t.call("GET", "/api/requests", Some(&parent), None).await;
     assert_eq!(requests[0]["status"], "pending");
     assert_eq!(requests[0]["proposed_by"], "him");
+    assert_eq!(requests[0]["user"], "him");
     assert_eq!(requests[0]["note"], "tournament this weekend");
+
+    // Only for your own rules.
+    let (status, _, _) = t
+        .call(
+            "POST",
+            "/api/requests",
+            Some(&him),
+            Some(json!({"rules": rules(0), "user": 1})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 
     let approve = format!("/api/requests/{id}/approve");
     let (status, body, _) = t
@@ -300,7 +325,7 @@ async fn a_rejected_request_changes_nothing() {
     let t = Test::new();
     let parent = t.login("parent").await;
     let him = t.login("him").await;
-    t.call("PUT", "/api/config", Some(&parent), Some(rules(60)))
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(60)))
         .await;
     let (_, body, _) = t
         .call(
@@ -1179,4 +1204,178 @@ async fn guessing_names_that_dont_exist_reports_nothing() {
     let (status, _) = t.login_from("203.0.113.9", "nobody", "whatever").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     t.no_more_than(0).await;
+}
+
+#[tokio::test]
+async fn devices_follow_their_persons_rules_and_share_only_their_budgets() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    t.call("PUT", "/api/config", Some(&parent), Some(rules(60)))
+        .await; // version 1, the parent's
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(120)))
+        .await; // version 2, his
+
+    let add = |name: &'static str, user: i64| {
+        let t = &t;
+        let parent = parent.clone();
+        async move {
+            let (status, body, _) = t
+                .call(
+                    "POST",
+                    "/api/devices",
+                    Some(&parent),
+                    Some(json!({"name": name, "user": user})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (
+                body["id"].as_i64().unwrap(),
+                format!("device:{}", body["token"].as_str().unwrap()),
+            )
+        }
+    };
+    let (_, her_laptop) = add("Her laptop", 1).await;
+    let (his_pc_id, his_pc) = add("His PC", 2).await;
+    let (_, his_phone) = add("His phone", 2).await;
+
+    let fetch = |token: String| {
+        let t = &t;
+        async move {
+            let (status, body, _) = t
+                .call("GET", "/api/device/config?have=0", Some(&token), None)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            verify_config(&t.public, &body.to_string()).unwrap()
+        }
+    };
+    assert_eq!(fetch(her_laptop.clone()).await.version, 1);
+    let his = fetch(his_pc.clone()).await;
+    assert_eq!(his.version, 2);
+    assert_eq!(his.limits.groups[0].daily_minutes, 120);
+
+    // Shared budgets: only his own devices count for his phone.
+    let day = chrono::Utc::now().date_naive().to_string();
+    let report = |token: String, seconds: u64| {
+        let t = &t;
+        let day = day.clone();
+        async move {
+            let (status, body, _) = t
+                .call(
+                    "POST",
+                    "/api/device/report",
+                    Some(&token),
+                    Some(json!({
+                        "device_time": chrono::Utc::now().timestamp(),
+                        "usage": [{"day": day, "seconds": {"Games": seconds}}],
+                        "events": [],
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    report(her_laptop.clone(), 3000).await;
+    report(his_pc.clone(), 600).await;
+    let answer = report(his_phone.clone(), 60).await;
+    assert_eq!(answer["others"]["seconds"]["Games"], 600);
+
+    let (_, devices, _) = t.call("GET", "/api/devices", Some(&parent), None).await;
+    assert_eq!(devices[1]["user"], "him");
+
+    // Moving his PC to her: her rules again, as a newer version.
+    let (status, _, _) = t
+        .call(
+            "PUT",
+            &format!("/api/devices/{his_pc_id}"),
+            Some(&parent),
+            Some(json!({"user": 1})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body, _) = t
+        .call("GET", "/api/device/config?have=2", Some(&his_pc), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let moved = verify_config(&t.public, &body.to_string()).unwrap();
+    assert_eq!(moved.version, 3);
+    assert_eq!(moved.limits.groups[0].daily_minutes, 60);
+    let answer = report(his_phone, 60).await;
+    assert!(answer["others"]["seconds"]["Games"].is_null(), "{answer}");
+}
+
+#[tokio::test]
+async fn more_time_reaches_the_persons_devices_for_that_day() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "His PC", "user": 2})),
+        )
+        .await;
+    let pc = format!("device:{}", body["token"].as_str().unwrap());
+    let day = chrono::Utc::now().date_naive().to_string();
+
+    let give = |who: String, body: Value| {
+        let t = &t;
+        async move {
+            t.call("POST", "/api/extensions", Some(&who), Some(body))
+                .await
+        }
+    };
+    let (status, _, _) = give(
+        him.clone(),
+        json!({"day": day, "group": "Games", "minutes": 30}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "members ask, they don't give"
+    );
+    let (status, _, _) = give(
+        parent.clone(),
+        json!({"user": 2, "day": day, "group": "Games", "minutes": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for minutes in [30, 15] {
+        let (status, _, _) = give(
+            parent.clone(),
+            json!({"user": 2, "day": day, "group": "Games", "minutes": minutes, "note": "homework done"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // Her own: not his.
+    give(
+        parent.clone(),
+        json!({"day": day, "group": "Games", "minutes": 60}),
+    )
+    .await;
+
+    let (_, answer, _) = t
+        .call(
+            "POST",
+            "/api/device/report",
+            Some(&pc),
+            Some(json!({
+                "device_time": chrono::Utc::now().timestamp(),
+                "usage": [{"day": day, "seconds": {"Games": 60}}],
+                "events": [],
+            })),
+        )
+        .await;
+    assert_eq!(answer["extra"]["seconds"]["Games"], 45 * 60, "{answer}");
+
+    let (_, list, _) = t
+        .call("GET", "/api/extensions?user=2", Some(&him), None)
+        .await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["by"], "parent");
+    assert_eq!(list[0]["note"], "homework done");
 }

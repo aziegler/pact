@@ -6,9 +6,9 @@ use dioxus::prelude::*;
 use pact_core::Limits;
 
 use super::programs::ProgramList;
-use crate::Failure;
-use crate::api::{self, AppRow, ConfigView, Device, Event, UsageRow};
+use crate::api::{self, AppRow, ConfigView, Created, Device, Event, Extension, UsageRow};
 use crate::util::{ago, budget_today, duration, now, when};
+use crate::{Failure, use_me, use_viewing};
 
 /// A device that hasn't reported for this long is shown as offline.
 const OFFLINE_AFTER: i64 = 10 * 60;
@@ -16,7 +16,8 @@ const CLOCK_TOLERANCE: i64 = 5 * 60;
 
 #[component]
 pub fn Overview() -> Element {
-    let config = use_resource(api::config);
+    let user = use_viewing().id();
+    let config = use_resource(move || api::config_of(user));
     match &*config.read() {
         None => rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => rsx! { Failure { error: error.clone() } },
@@ -25,10 +26,10 @@ pub fn Overview() -> Element {
             rsx! {
                 div { class: "grid",
                     TodayCard { config: config.clone() }
-                    DevicesCard { current: config.as_ref().map(|c| c.version) }
+                    DevicesCard { user, current: config.as_ref().map(|c| c.version) }
                 }
                 ProgramsToday { config: config.clone() }
-                EventsCard {}
+                EventsCard { user }
             }
         }
     }
@@ -36,35 +37,135 @@ pub fn Overview() -> Element {
 
 #[component]
 fn TodayCard(config: Option<ConfigView>) -> Element {
+    let viewing = use_viewing();
+    let user = viewing.id();
+    let approver = use_me().is_approver();
     let limits = config
         .as_ref()
         .map(|c| c.rules.limits.clone())
         .unwrap_or_default();
     let today = budget_today(&limits);
-    let usage = use_resource(move || async move {
-        api::get::<Vec<UsageRow>>(&format!("/api/usage?from={today}&to={today}")).await
+    let mut data = use_resource(move || async move {
+        let range = format!("from={today}&to={today}&user={user}");
+        let usage = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
+        let extra = api::get::<Vec<Extension>>(&format!("/api/extensions?{range}")).await?;
+        Ok::<_, api::ApiError>((usage, extra))
     });
 
-    let rows = match &*usage.read() {
+    let (rows, extensions) = match &*data.read() {
         None => {
             return rsx! { section { class: "card", h2 { "Today" } p { class: "loading", "Loading…" } } };
         }
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
-        Some(Ok(rows)) => rows.clone(),
+        Some(Ok(data)) => data.clone(),
     };
     let used = totals(&rows);
+    let mut extra: BTreeMap<String, u32> = BTreeMap::new();
+    for e in &extensions {
+        *extra.entry(e.group.clone()).or_default() += e.minutes;
+    }
     let day_starts = limits.day_starts.format("%H:%M").to_string();
     let items = today_items(&limits, &used);
+    let whose = if user == use_me().id {
+        "your".to_owned()
+    } else {
+        format!("{}'s", viewing.name())
+    };
 
     rsx! {
         section { class: "card",
             h2 { "Today" }
-            p { class: "muted", "Since {day_starts}, across all devices." }
+            p { class: "muted", "Since {day_starts}, across {whose} devices." }
             if items.is_empty() {
                 p { class: "muted", "No groups yet. Add some under Rules." }
             }
             for (name, seconds, limit) in items {
-                Meter { name, seconds, limit }
+                Meter {
+                    key: "{name}",
+                    name: name.clone(),
+                    seconds,
+                    limit: limit.map(|l| l + extra.get(&name).copied().unwrap_or(0)),
+                    extra: extra.get(&name).copied().unwrap_or(0),
+                }
+                if approver && limit.is_some() {
+                    MoreTime {
+                        user,
+                        day: today.to_string(),
+                        group: name,
+                        on_given: move |_| data.restart(),
+                    }
+                }
+            }
+            if !extensions.is_empty() {
+                ul { class: "plain small muted",
+                    for e in extensions {
+                        li { key: "{e.id}",
+                            "+{e.minutes} min {e.group}, by {e.by} at {when(e.created_at)}"
+                            if !e.note.is_empty() { ": “{e.note}”" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Buttons giving more time today, with an optional note.
+#[component]
+fn MoreTime(user: i64, day: String, group: String, on_given: EventHandler<()>) -> Element {
+    let mut open = use_signal(|| false);
+    let mut note = use_signal(String::new);
+    let mut error = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+    if !open() {
+        return rsx! {
+            div { class: "more-time",
+                button { class: "link", onclick: move |_| open.set(true), "More time…" }
+            }
+        };
+    }
+    let give = move |minutes: u32| {
+        let day = day.clone();
+        let group = group.clone();
+        async move {
+            busy.set(true);
+            let body = serde_json::json!({
+                "user": user, "day": day, "group": group, "minutes": minutes, "note": note(),
+            });
+            let result = api::post::<_, Created>("/api/extensions", &body).await;
+            busy.set(false);
+            match result {
+                Ok(_) => {
+                    open.set(false);
+                    note.set(String::new());
+                    error.set(None);
+                    on_given.call(());
+                }
+                Err(e) => error.set(Some(e.to_string())),
+            }
+        }
+    };
+    rsx! {
+        div { class: "more-time",
+            for minutes in [15u32, 30, 60] {
+                button {
+                    key: "{minutes}",
+                    disabled: busy(),
+                    onclick: {
+                        let give = give.clone();
+                        move |_| give(minutes)
+                    },
+                    "+{minutes} min"
+                }
+            }
+            input {
+                placeholder: "Note (optional)",
+                value: "{note}",
+                oninput: move |e| note.set(e.value()),
+            }
+            button { class: "link", onclick: move |_| open.set(false), "Cancel" }
+            if let Some(message) = error() {
+                span { class: "error", "{message}" }
             }
         }
     }
@@ -101,7 +202,7 @@ fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u6
 }
 
 #[component]
-fn Meter(name: String, seconds: u64, limit: Option<u32>) -> Element {
+fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra: u32) -> Element {
     let (percent, over, of) = match limit {
         Some(0) => (100.0, true, "blocked".to_owned()),
         Some(minutes) => {
@@ -109,7 +210,14 @@ fn Meter(name: String, seconds: u64, limit: Option<u32>) -> Element {
             (
                 (ratio * 100.0).min(100.0),
                 ratio >= 1.0,
-                format!("of {}", duration(u64::from(minutes) * 60)),
+                if extra > 0 {
+                    format!(
+                        "of {} (+{extra} min today)",
+                        duration(u64::from(minutes) * 60)
+                    )
+                } else {
+                    format!("of {}", duration(u64::from(minutes) * 60))
+                },
             )
         }
         None => (0.0, false, "no limit".to_owned()),
@@ -130,10 +238,11 @@ fn Meter(name: String, seconds: u64, limit: Option<u32>) -> Element {
 
 #[component]
 fn ProgramsToday(config: Option<ConfigView>) -> Element {
+    let user = use_viewing().id();
     let limits = config.map(|c| c.rules.limits).unwrap_or_default();
     let today = budget_today(&limits);
     let apps = use_resource(move || async move {
-        api::get::<Vec<AppRow>>(&format!("/api/apps?from={today}&to={today}")).await
+        api::get::<Vec<AppRow>>(&format!("/api/apps?from={today}&to={today}&user={user}")).await
     });
     match &*apps.read() {
         Some(Ok(rows)) => rsx! {
@@ -150,7 +259,7 @@ fn ProgramsToday(config: Option<ConfigView>) -> Element {
 }
 
 #[component]
-fn DevicesCard(current: Option<u64>) -> Element {
+fn DevicesCard(user: i64, current: Option<u64>) -> Element {
     let devices = use_resource(|| async { api::get::<Vec<Device>>("/api/devices").await });
     let list = match &*devices.read() {
         None => {
@@ -159,7 +268,7 @@ fn DevicesCard(current: Option<u64>) -> Element {
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
         Some(Ok(list)) => list
             .iter()
-            .filter(|d| !d.revoked)
+            .filter(|d| !d.revoked && d.user_id == Some(user))
             .cloned()
             .collect::<Vec<_>>(),
     };
@@ -215,8 +324,10 @@ pub fn DeviceStatus(device: Device, current: Option<u64>) -> Element {
 }
 
 #[component]
-fn EventsCard() -> Element {
-    let events = use_resource(|| async { api::get::<Vec<Event>>("/api/events?limit=20").await });
+fn EventsCard(user: i64) -> Element {
+    let events = use_resource(move || async move {
+        api::get::<Vec<Event>>(&format!("/api/events?limit=20&user={user}")).await
+    });
     let list = match &*events.read() {
         None => return rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },

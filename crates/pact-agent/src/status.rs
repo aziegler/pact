@@ -79,8 +79,14 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
         } else {
             String::new()
         };
+        let extra = state.ledger.extra(&group.name) / 60;
+        let more = if extra > 0 {
+            format!(" + {extra} more today")
+        } else {
+            String::new()
+        };
         line(format!(
-            "  {:<16} {:>3} of {} minutes{shared}",
+            "  {:<16} {:>3} of {}{more} minutes{shared}",
             group.name,
             used / 60,
             group.daily_minutes

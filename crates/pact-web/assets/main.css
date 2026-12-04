@@ -72,6 +72,30 @@ header nav a {
 header nav a:hover { color: var(--text); }
 header nav a.active { color: var(--text); background: var(--accent-soft); font-weight: 600; }
 .who { display: flex; align-items: center; gap: 0.5rem; }
+.people {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.5rem 1rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+.people .person {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.2rem 0.8rem;
+  background: transparent;
+  color: var(--muted);
+}
+.people .person.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+.more-time { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0.25rem 0 0.75rem; }
+.more-time button { padding: 0.15rem 0.6rem; }
+.more-time input { flex: 1; min-width: 8rem; }
 @media (max-width: 700px) {
   header.top { justify-content: space-between; }
   header nav { order: 3; flex-basis: 100%; flex-wrap: nowrap; overflow-x: auto; }

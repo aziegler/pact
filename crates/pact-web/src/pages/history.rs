@@ -6,21 +6,23 @@ use chrono::{Days, NaiveDate};
 use dioxus::prelude::*;
 
 use super::programs::ProgramList;
-use crate::Failure;
 use crate::api::{self, AppRow, UsageRow};
 use crate::util::{budget_today, duration, short_day};
+use crate::{Failure, use_viewing};
 
 const DAYS: u64 = 30;
 
 #[component]
 pub fn History() -> Element {
-    let data = use_resource(|| async {
-        let config = api::config().await?;
+    let user = use_viewing().id();
+    let data = use_resource(move || async move {
+        let config = api::config_of(user).await?;
         let limits = config.map(|c| c.rules.limits).unwrap_or_default();
         let to = budget_today(&limits);
         let from = to.checked_sub_days(Days::new(DAYS - 1)).unwrap_or(to);
-        let rows = api::get::<Vec<UsageRow>>(&format!("/api/usage?from={from}&to={to}")).await?;
-        let apps = api::get::<Vec<AppRow>>(&format!("/api/apps?from={from}&to={to}")).await?;
+        let range = format!("from={from}&to={to}&user={user}");
+        let rows = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
+        let apps = api::get::<Vec<AppRow>>(&format!("/api/apps?{range}")).await?;
         Ok::<_, api::ApiError>((limits, from, rows, apps))
     });
     // None shows every device added up.

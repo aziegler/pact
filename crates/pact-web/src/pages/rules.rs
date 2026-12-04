@@ -7,7 +7,7 @@ use pact_core::{Counting, Group, Limits, NightWindow, Rules as RuleSet, Schedule
 
 use crate::api::{self, ConfigVersion, Created, Device, Saved};
 use crate::util::when;
-use crate::{Failure, use_me};
+use crate::{Failure, use_me, use_viewing};
 
 const WEEK: [Weekday; 7] = [
     Weekday::Mon,
@@ -32,8 +32,9 @@ fn starting_rules() -> RuleSet {
 
 #[component]
 pub fn Rules() -> Element {
-    let mut config = use_resource(|| async {
-        let current = api::config().await?;
+    let user = use_viewing().id();
+    let mut config = use_resource(move || async move {
+        let current = api::config_of(user).await?;
         let devices = api::get::<Vec<Device>>("/api/devices").await?;
         Ok::<_, api::ApiError>((current, devices))
     });
@@ -50,7 +51,7 @@ pub fn Rules() -> Element {
             // window still lists, so it can be unticked.
             let mut names: Vec<String> = devices
                 .iter()
-                .filter(|d| !d.revoked)
+                .filter(|d| !d.revoked && d.user_id == Some(user))
                 .map(|d| d.name.clone())
                 .collect();
             for window in &rules.night.windows {
@@ -67,9 +68,10 @@ pub fn Rules() -> Element {
                         initial: rules,
                         devices: names,
                         version,
+                        user,
                         on_saved: move |_| config.restart(),
                     }
-                    VersionList {}
+                    VersionList { user }
                 }
             }
         }
@@ -81,9 +83,14 @@ fn Editor(
     initial: RuleSet,
     devices: Vec<String>,
     version: Option<u64>,
+    user: i64,
     on_saved: EventHandler<()>,
 ) -> Element {
     let me = use_me();
+    let viewing = use_viewing();
+    // Members change only their own rules, through a request.
+    let read_only = !me.is_approver() && user != me.id;
+    let owner_name = viewing.name();
     let mut draft = use_signal(|| initial.clone());
     // Bumped by "Undo changes" so the fields show the original values again.
     let mut generation = use_signal(|| 0u32);
@@ -93,7 +100,6 @@ fn Editor(
 
     let changed = *draft.read() != initial;
     let problem = draft.read().validate().err().map(|e| e.to_string());
-    let next = version.map_or(1, |v| v + 1);
     let approver = me.is_approver();
 
     let reset_to = initial.clone();
@@ -103,7 +109,7 @@ fn Editor(
             busy.set(true);
             let rules = draft();
             let result = if approver {
-                api::put::<_, Saved>("/api/config", &rules)
+                api::put::<_, Saved>(&format!("/api/config?user={user}"), &rules)
                     .await
                     .map(|saved| {
                         format!(
@@ -139,7 +145,9 @@ fn Editor(
     let rules = draft();
     rsx! {
         div { class: "title-row",
-            h1 { "Rules" }
+            h1 {
+                if user == me.id { "Your rules" } else { "{owner_name}'s rules" }
+            }
             span { class: "muted",
                 match version {
                     Some(v) => rsx! { "Version {v}" },
@@ -147,7 +155,9 @@ fn Editor(
                 }
             }
         }
-        if !approver {
+        if read_only {
+            p { class: "muted", "Only an approver can change {owner_name}'s rules." }
+        } else if !approver {
             p { class: "muted", "Changes you make here are sent as a request. They apply once approved." }
         }
 
@@ -161,7 +171,9 @@ fn Editor(
             }
         }
 
-        section { class: if changed { "card actions dirty" } else { "card actions" },
+        section {
+            class: if changed { "card actions dirty" } else { "card actions" },
+            hidden: read_only,
             if let Some(problem) = &problem {
                 p { class: "error", "{problem}" }
             }
@@ -175,7 +187,7 @@ fn Editor(
                     class: "primary",
                     disabled: !changed || problem.is_some() || busy(),
                     onclick: submit,
-                    if approver { "Save and sign as version {next}" } else { "Send for approval" }
+                    if approver { "Save and sign" } else { "Send for approval" }
                 }
                 button {
                     disabled: !changed || busy(),
@@ -472,8 +484,10 @@ fn MinutesField(value: Vec<u32>, on_change: EventHandler<Vec<u32>>) -> Element {
 }
 
 #[component]
-fn VersionList() -> Element {
-    let versions = use_resource(|| async { api::get::<Vec<ConfigVersion>>("/api/configs").await });
+fn VersionList(user: i64) -> Element {
+    let versions = use_resource(move || async move {
+        api::get::<Vec<ConfigVersion>>(&format!("/api/configs?user={user}")).await
+    });
     let list = match &*versions.read() {
         Some(Ok(list)) => list.clone(),
         _ => return rsx! {},

@@ -149,6 +149,8 @@ impl FromRequestParts<Shared> for Approver {
 pub struct Device {
     pub id: i64,
     pub name: String,
+    /// The person whose rules it follows.
+    pub owner: i64,
 }
 
 impl FromRequestParts<Shared> for Device {
@@ -166,12 +168,13 @@ impl FromRequestParts<Shared> for Device {
             .ok_or(ApiError::Unauthenticated)?;
         let db = state.db();
         db.query_row(
-            "SELECT id, name FROM devices WHERE token_hash = ?1 AND revoked = 0",
+            "SELECT id, name, user_id FROM devices WHERE token_hash = ?1 AND revoked = 0",
             [token_hash(token)],
             |row| {
                 Ok(Device {
                     id: row.get(0)?,
                     name: row.get(1)?,
+                    owner: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 })
             },
         )

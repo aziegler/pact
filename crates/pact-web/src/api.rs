@@ -76,9 +76,9 @@ pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> Api
     finish(request.send().await).await
 }
 
-/// `Ok(None)` when no config has been saved yet.
-pub async fn config() -> ApiResult<Option<ConfigView>> {
-    match get::<ConfigView>("/api/config").await {
+/// Someone's rules; `Ok(None)` when none have been saved for them yet.
+pub async fn config_of(user: i64) -> ApiResult<Option<ConfigView>> {
+    match get::<ConfigView>(&format!("/api/config?user={user}")).await {
         Ok(config) => Ok(Some(config)),
         Err(ApiError::NotFound) => Ok(None),
         Err(error) => Err(error),
@@ -117,6 +117,22 @@ pub struct ConfigVersion {
     pub created_at: i64,
     pub created_by: String,
     pub request_id: Option<i64>,
+    /// Whose rules.
+    #[serde(default)]
+    pub user_id: Option<i64>,
+}
+
+/// More time given for one day.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Extension {
+    pub id: i64,
+    pub user_id: i64,
+    pub day: String,
+    pub group: String,
+    pub minutes: u32,
+    pub note: String,
+    pub by: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -131,6 +147,9 @@ pub struct ChangeRequest {
     pub decided_by: Option<String>,
     pub decided_at: Option<i64>,
     pub decision_note: String,
+    /// Whose rules it changes: always the proposer's own.
+    #[serde(default)]
+    pub user_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -145,6 +164,11 @@ pub struct Device {
     /// Until when a pairing code made for it can be used.
     #[serde(default)]
     pub pairing_until: Option<i64>,
+    /// Whose rules it follows.
+    #[serde(default)]
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 /// Time in one program, on one device and day.

@@ -51,6 +51,9 @@ pub struct Answer {
     /// What the other devices used, for shared budgets.
     #[serde(default)]
     pub others: Option<Others>,
+    /// Extra time granted for the same day, per group.
+    #[serde(default)]
+    pub extra: Option<Others>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

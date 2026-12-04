@@ -43,6 +43,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/requests/{id}/approve", post(approve_request))
         .route("/api/requests/{id}/reject", post(reject_request))
         .route("/api/devices", get(list_devices).post(create_device))
+        .route("/api/devices/{id}", put(move_device))
+        .route("/api/extensions", get(list_extensions).post(add_extension))
         .route("/api/devices/{id}/revoke", post(revoke_device))
         .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
@@ -225,7 +227,8 @@ async fn create_user(
     Ok(Json(json!({ "id": id })))
 }
 
-async fn list_users(State(state): State<Shared>, _: Approver) -> ApiResult<Json<Vec<User>>> {
+/// Everyone sees who's in the household: rules and devices belong to people.
+async fn list_users(State(state): State<Shared>, _: User) -> ApiResult<Json<Vec<User>>> {
     let db = state.db();
     let mut statement = db.prepare("SELECT id, name, role FROM users ORDER BY id")?;
     let users = statement
@@ -240,65 +243,102 @@ fn parse_config(text: &str) -> ApiResult<Config> {
     Ok(serde_json::from_str(text)?)
 }
 
-/// Signs `rules` as the next version and stores it.
+/// Signs `rules` as `owner`'s next version and stores it.
 fn apply_rules(
     db: &Connection,
     key: &SigningKey,
+    owner: i64,
     rules: Rules,
     by: i64,
     request: Option<i64>,
 ) -> ApiResult<u64> {
-    let version = db::latest_config(db)?.map_or(1, |(v, _, _)| v + 1);
+    let version = db::highest_version(db)? + 1;
     let config = rules.into_config(version);
     let signed = sign_config(key, &config)?;
     db.execute(
-        "INSERT INTO configs (version, config_json, signed, created_at, created_by, request_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO configs (version, config_json, signed, created_at, created_by, request_id, user_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             version as i64,
             serde_json::to_string(&config)?,
             signed,
             now(),
             by,
-            request
+            request,
+            owner
         ],
     )?;
     Ok(version)
 }
 
-async fn get_config(State(state): State<Shared>, _: User) -> ApiResult<Json<Value>> {
+/// `?user=ID`: whose rules. Without it, your own.
+#[derive(Deserialize)]
+struct Whose {
+    user: Option<i64>,
+}
+
+impl Whose {
+    fn or(&self, user: &User) -> i64 {
+        self.user.unwrap_or(user.id)
+    }
+}
+
+async fn get_config(
+    State(state): State<Shared>,
+    user: User,
+    Query(whose): Query<Whose>,
+) -> ApiResult<Json<Value>> {
+    let owner = whose.or(&user);
     let db = state.db();
-    let (version, text, _) = db::latest_config(&db)?.ok_or(ApiError::NotFound)?;
+    let (version, text, _) = db::latest_config(&db, owner)?.ok_or(ApiError::NotFound)?;
     let config = parse_config(&text)?;
     Ok(Json(json!({
         "version": version,
+        "user": owner,
         "rules": Rules::from(config),
     })))
 }
 
+/// Approvers change anyone's rules directly; members ask with a request.
 async fn put_config(
     State(state): State<Shared>,
     Approver(user): Approver,
+    Query(whose): Query<Whose>,
     Json(rules): Json<Rules>,
 ) -> ApiResult<Json<Value>> {
+    let owner = whose.or(&user);
     let db = state.db();
-    let version = apply_rules(&db, state.key(), rules, user.id, None)?;
+    if !db::user_exists(&db, owner)? {
+        return Err(ApiError::NotFound);
+    }
+    let version = apply_rules(&db, state.key(), owner, rules, user.id, None)?;
     Ok(Json(json!({ "version": version })))
 }
 
-async fn list_configs(State(state): State<Shared>, _: User) -> ApiResult<Json<Vec<Value>>> {
+/// Every version, newest first, for everyone or for `?user=ID`.
+async fn list_configs(
+    State(state): State<Shared>,
+    _: User,
+    Query(whose): Query<Whose>,
+) -> ApiResult<Json<Vec<Value>>> {
     let db = state.db();
     let mut statement = db.prepare(
-        "SELECT c.version, c.created_at, u.name, c.request_id
-         FROM configs c JOIN users u ON u.id = c.created_by ORDER BY c.version DESC",
+        "SELECT c.version, c.created_at, u.name, c.request_id, c.user_id, o.name
+         FROM configs c
+         JOIN users u ON u.id = c.created_by
+         LEFT JOIN users o ON o.id = c.user_id
+         WHERE ?1 IS NULL OR c.user_id = ?1
+         ORDER BY c.version DESC",
     )?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([whose.user], |row| {
             Ok(json!({
                 "version": row.get::<_, i64>(0)?,
                 "created_at": row.get::<_, i64>(1)?,
                 "created_by": row.get::<_, String>(2)?,
                 "request_id": row.get::<_, Option<i64>>(3)?,
+                "user_id": row.get::<_, Option<i64>>(4)?,
+                "user": row.get::<_, Option<String>>(5)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -312,6 +352,9 @@ struct NewRequest {
     rules: Rules,
     #[serde(default)]
     note: String,
+    /// Whose rules; only your own. Without it, your own.
+    #[serde(default)]
+    user: Option<i64>,
 }
 
 async fn create_request(
@@ -323,17 +366,22 @@ async fn create_request(
     body.rules
         .validate()
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    // Requests are for your own rules; approvers change others' directly.
+    if body.user.is_some_and(|owner| owner != user.id) {
+        return Err(ApiError::Forbidden);
+    }
     let db = state.db();
-    let base = db::latest_config(&db)?.map(|(v, _, _)| v as i64);
+    let base = db::latest_config(&db, user.id)?.map(|(v, _, _)| v as i64);
     db.execute(
-        "INSERT INTO requests (proposed_by, base_version, config_json, note, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO requests (proposed_by, base_version, config_json, note, created_at, user_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             user.id,
             base,
             serde_json::to_string(&body.rules)?,
             body.note,
-            now()
+            now(),
+            user.id
         ],
     )?;
     let id = db.last_insert_rowid();
@@ -364,10 +412,11 @@ async fn list_requests(State(state): State<Shared>, _: User) -> ApiResult<Json<V
     let db = state.db();
     let mut statement = db.prepare(
         "SELECT r.id, p.name, r.base_version, r.config_json, r.note, r.status, r.created_at,
-                d.name, r.decided_at, r.decision_note
+                d.name, r.decided_at, r.decision_note, r.user_id, o.name
          FROM requests r
          JOIN users p ON p.id = r.proposed_by
          LEFT JOIN users d ON d.id = r.decided_by
+         LEFT JOIN users o ON o.id = r.user_id
          ORDER BY r.id DESC",
     )?;
     let rows = statement
@@ -384,28 +433,41 @@ async fn list_requests(State(state): State<Shared>, _: User) -> ApiResult<Json<V
                 "decided_by": row.get::<_, Option<String>>(7)?,
                 "decided_at": row.get::<_, Option<i64>>(8)?,
                 "decision_note": row.get::<_, String>(9)?,
+                "user_id": row.get::<_, Option<i64>>(10)?,
+                "user": row.get::<_, Option<String>>(11)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
 }
 
-/// The rules a pending request proposes, and who proposed them.
-fn pending_request(db: &Connection, id: i64) -> ApiResult<(Rules, i64)> {
-    let found: Option<(String, String, i64)> = db
+/// A pending request.
+struct Pending {
+    rules: Rules,
+    proposer: i64,
+    /// Whose rules it changes.
+    owner: i64,
+}
+
+fn pending_request(db: &Connection, id: i64) -> ApiResult<Pending> {
+    let found: Option<(String, String, i64, Option<i64>)> = db
         .query_row(
-            "SELECT status, config_json, proposed_by FROM requests WHERE id = ?1",
+            "SELECT status, config_json, proposed_by, user_id FROM requests WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let (status, rules, proposer) = found.ok_or(ApiError::NotFound)?;
+    let (status, rules, proposer, owner) = found.ok_or(ApiError::NotFound)?;
     if status != "pending" {
         return Err(ApiError::Conflict(format!(
             "this request is already {status}"
         )));
     }
-    Ok((serde_json::from_str(&rules)?, proposer))
+    Ok(Pending {
+        rules: serde_json::from_str(&rules)?,
+        proposer,
+        owner: owner.unwrap_or(proposer),
+    })
 }
 
 /// Tells whoever asked what was decided, unless they decided it themselves.
@@ -452,8 +514,12 @@ async fn approve_request(
 ) -> ApiResult<Json<Value>> {
     let mut db = state.db();
     let transaction = db.transaction()?;
-    let (rules, proposer) = pending_request(&transaction, id)?;
-    let version = apply_rules(&transaction, state.key(), rules, user.id, Some(id))?;
+    let Pending {
+        rules,
+        proposer,
+        owner,
+    } = pending_request(&transaction, id)?;
+    let version = apply_rules(&transaction, state.key(), owner, rules, user.id, Some(id))?;
     transaction.execute(
         "UPDATE requests SET status = 'approved', decided_by = ?1, decided_at = ?2,
          decision_note = ?3 WHERE id = ?4",
@@ -481,7 +547,7 @@ async fn reject_request(
     Json(decision): Json<Decision>,
 ) -> ApiResult<StatusCode> {
     let db = state.db();
-    let (_, proposer) = pending_request(&db, id)?;
+    let Pending { proposer, .. } = pending_request(&db, id)?;
     db.execute(
         "UPDATE requests SET status = 'rejected', decided_by = ?1, decided_at = ?2,
          decision_note = ?3 WHERE id = ?4",
@@ -502,6 +568,9 @@ async fn reject_request(
 #[derive(Deserialize)]
 struct NewDevice {
     name: String,
+    /// Whose rules it follows. Without it, the approver adding it.
+    #[serde(default)]
+    user: Option<i64>,
 }
 
 /// How long a pairing code can be used.
@@ -527,7 +596,7 @@ fn new_pairing(db: &Connection, device: i64) -> ApiResult<(String, i64)> {
 /// stored. Pairing gives the device a new token, so either works, not both.
 async fn create_device(
     State(state): State<Shared>,
-    _: Approver,
+    Approver(approver): Approver,
     Json(body): Json<NewDevice>,
 ) -> ApiResult<Json<Value>> {
     let name = body.name.trim();
@@ -535,10 +604,14 @@ async fn create_device(
         return Err(ApiError::BadRequest("the name can't be empty".into()));
     }
     let (token, hash) = new_token()?;
+    let owner = body.user.unwrap_or(approver.id);
     let db = state.db();
+    if !db::user_exists(&db, owner)? {
+        return Err(ApiError::BadRequest("no such person".into()));
+    }
     db.execute(
-        "INSERT INTO devices (name, token_hash, created_at) VALUES (?1, ?2, ?3)",
-        params![name, hash, now()],
+        "INSERT INTO devices (name, token_hash, created_at, user_id) VALUES (?1, ?2, ?3, ?4)",
+        params![name, hash, now(), owner],
     )
     .map_err(|_| ApiError::Conflict(format!("a device called {name:?} exists")))?;
     let id = db.last_insert_rowid();
@@ -632,9 +705,9 @@ async fn device_pair(
 async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Vec<Value>>> {
     let db = state.db();
     let mut statement = db.prepare(
-        "SELECT id, name, revoked, created_at, last_seen, config_version, clock_offset,
-                pair_expires
-         FROM devices ORDER BY id",
+        "SELECT d.id, d.name, d.revoked, d.created_at, d.last_seen, d.config_version,
+                d.clock_offset, d.pair_expires, d.user_id, u.name
+         FROM devices d LEFT JOIN users u ON u.id = d.user_id ORDER BY d.id",
     )?;
     let rows = statement
         .query_map([], |row| {
@@ -647,10 +720,69 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
                 "config_version": row.get::<_, Option<i64>>(5)?,
                 "clock_offset": row.get::<_, Option<i64>>(6)?,
                 "pairing_until": row.get::<_, Option<i64>>(7)?.filter(|t| *t > now()),
+                "user_id": row.get::<_, Option<i64>>(8)?,
+                "user": row.get::<_, Option<String>>(9)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveDevice {
+    user: i64,
+}
+
+/// Gives a device to another person. Their rules are signed again as a new
+/// version, so the device takes them at its next check: versions count
+/// across people, and a device only takes newer ones.
+async fn move_device(
+    State(state): State<Shared>,
+    Approver(approver): Approver,
+    Path(id): Path<i64>,
+    Json(body): Json<MoveDevice>,
+) -> ApiResult<StatusCode> {
+    let mut db = state.db();
+    let transaction = db.transaction()?;
+    if !db::user_exists(&transaction, body.user)? {
+        return Err(ApiError::BadRequest("no such person".into()));
+    }
+    let current: Option<i64> = transaction
+        .query_row("SELECT user_id FROM devices WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    if current == Some(body.user) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    transaction.execute(
+        "UPDATE devices SET user_id = ?1 WHERE id = ?2",
+        params![body.user, id],
+    )?;
+    // Someone without rules gets empty ones: no night windows, no limits.
+    let rules = match db::latest_config(&transaction, body.user)? {
+        Some((_, text, _)) => Rules::from(parse_config(&text)?),
+        None => Rules {
+            night: pact_core::Schedule {
+                windows: Vec::new(),
+                warn_minutes: vec![15, 5, 1],
+                relock_seconds: 60,
+            },
+            limits: pact_core::Limits::default(),
+        },
+    };
+    apply_rules(
+        &transaction,
+        state.key(),
+        body.user,
+        rules,
+        approver.id,
+        None,
+    )?;
+    transaction.commit()?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke_device(
@@ -673,6 +805,8 @@ async fn revoke_device(
 struct Range {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
+    /// Only this person's devices.
+    user: Option<i64>,
 }
 
 async fn get_usage(
@@ -688,17 +822,21 @@ async fn get_usage(
     let db = state.db();
     let mut statement = db.prepare(
         "SELECT d.name, u.day, u.grp, u.seconds FROM usage u JOIN devices d ON d.id = u.device_id
-         WHERE u.day >= ?1 AND u.day <= ?2 ORDER BY u.day, d.name, u.grp",
+         WHERE u.day >= ?1 AND u.day <= ?2 AND (?3 IS NULL OR d.user_id = ?3)
+         ORDER BY u.day, d.name, u.grp",
     )?;
     let rows = statement
-        .query_map(params![from.to_string(), to.to_string()], |row| {
-            Ok(json!({
-                "device": row.get::<_, String>(0)?,
-                "day": row.get::<_, String>(1)?,
-                "group": row.get::<_, String>(2)?,
-                "seconds": row.get::<_, i64>(3)?,
-            }))
-        })?
+        .query_map(
+            params![from.to_string(), to.to_string(), range.user],
+            |row| {
+                Ok(json!({
+                    "device": row.get::<_, String>(0)?,
+                    "day": row.get::<_, String>(1)?,
+                    "group": row.get::<_, String>(2)?,
+                    "seconds": row.get::<_, i64>(3)?,
+                }))
+            },
+        )?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
 }
@@ -726,17 +864,21 @@ async fn get_apps(
     let db = state.db();
     let mut statement = db.prepare(
         "SELECT d.name, a.day, a.app, a.seconds FROM app_usage a JOIN devices d ON d.id = a.device_id
-         WHERE a.day >= ?1 AND a.day <= ?2 ORDER BY a.day, d.name, a.app",
+         WHERE a.day >= ?1 AND a.day <= ?2 AND (?3 IS NULL OR d.user_id = ?3)
+         ORDER BY a.day, d.name, a.app",
     )?;
     let rows = statement
-        .query_map(params![from.to_string(), to.to_string()], |row| {
-            Ok(json!({
-                "device": row.get::<_, String>(0)?,
-                "day": row.get::<_, String>(1)?,
-                "app": row.get::<_, String>(2)?,
-                "seconds": row.get::<_, i64>(3)?,
-            }))
-        })?
+        .query_map(
+            params![from.to_string(), to.to_string(), range.user],
+            |row| {
+                Ok(json!({
+                    "device": row.get::<_, String>(0)?,
+                    "day": row.get::<_, String>(1)?,
+                    "app": row.get::<_, String>(2)?,
+                    "seconds": row.get::<_, i64>(3)?,
+                }))
+            },
+        )?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
 }
@@ -744,6 +886,8 @@ async fn get_apps(
 #[derive(Deserialize)]
 struct EventQuery {
     limit: Option<u32>,
+    /// Only this person's devices, and the server's own events.
+    user: Option<i64>,
 }
 
 async fn get_events(
@@ -756,10 +900,11 @@ async fn get_events(
     let mut statement = db.prepare(
         "SELECT e.id, d.name, e.at, e.received_at, e.message, e.kind
          FROM events e LEFT JOIN devices d ON d.id = e.device_id
+         WHERE ?2 IS NULL OR d.id IS NULL OR d.user_id = ?2
          ORDER BY e.at DESC, e.id DESC LIMIT ?1",
     )?;
     let rows = statement
-        .query_map([limit], |row| {
+        .query_map(params![limit, query.user], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "device": row.get::<_, Option<String>>(1)?,
@@ -792,7 +937,7 @@ async fn device_config(
         "UPDATE devices SET last_seen = ?1, config_version = ?2 WHERE id = ?3",
         params![now(), have as i64, device.id],
     )?;
-    match db::latest_config(&db)? {
+    match db::latest_config(&db, device.owner)? {
         Some((version, _, signed)) if version > have => {
             Ok(([(CONTENT_TYPE, "application/json")], signed).into_response())
         }
@@ -957,11 +1102,31 @@ async fn device_report(
     // latest day, so it can count that against the limits too.
     let others = match report.usage.iter().map(|u| u.day).max() {
         Some(day) => {
+            // Only the same person's devices: each has their own budgets.
             let mut statement = transaction.prepare(
-                "SELECT grp, SUM(seconds) FROM usage WHERE day = ?1 AND device_id != ?2 GROUP BY grp",
+                "SELECT grp, SUM(seconds) FROM usage
+                 WHERE day = ?1 AND device_id != ?2
+                   AND device_id IN (SELECT id FROM devices WHERE user_id = ?3)
+                 GROUP BY grp",
             )?;
             let seconds = statement
-                .query_map(params![day.to_string(), device.id], |row| {
+                .query_map(params![day.to_string(), device.id, device.owner], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            json!({ "day": day, "seconds": seconds })
+        }
+        None => Value::Null,
+    };
+
+    let extra = match report.usage.iter().map(|u| u.day).max() {
+        Some(day) => {
+            let mut statement = transaction.prepare(
+                "SELECT grp, SUM(minutes) * 60 FROM extensions
+                 WHERE user_id = ?1 AND day = ?2 GROUP BY grp",
+            )?;
+            let seconds = statement
+                .query_map(params![device.owner, day.to_string()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?
                 .collect::<Result<BTreeMap<_, _>, _>>()?;
@@ -979,7 +1144,119 @@ async fn device_report(
         "server_time": server_time,
         "device": device.name,
         "others": others,
+        "extra": extra,
     })))
+}
+
+// ---------------------------------------------------------------- more time
+
+/// More time for one day is capped, so a typo can't lift a limit for good.
+const MAX_EXTRA_MINUTES: u32 = 12 * 60;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewExtension {
+    /// Whose budget. Without it, your own.
+    #[serde(default)]
+    user: Option<i64>,
+    /// The budget day, as the devices count it (the dashboard knows when
+    /// the day starts).
+    day: NaiveDate,
+    group: String,
+    minutes: u32,
+    #[serde(default)]
+    note: String,
+}
+
+/// Approvers give more time to anyone, themselves included. Takes effect at
+/// each device's next report, within a minute.
+async fn add_extension(
+    State(state): State<Shared>,
+    Approver(approver): Approver,
+    Json(body): Json<NewExtension>,
+) -> ApiResult<Json<Value>> {
+    if body.minutes == 0 || body.minutes > MAX_EXTRA_MINUTES {
+        return Err(ApiError::BadRequest(format!(
+            "give between 1 and {MAX_EXTRA_MINUTES} minutes"
+        )));
+    }
+    let owner = body.user.unwrap_or(approver.id);
+    let group = body.group.trim();
+    if group.is_empty() {
+        return Err(ApiError::BadRequest("which group?".into()));
+    }
+    let db = state.db();
+    if !db::user_exists(&db, owner)? {
+        return Err(ApiError::BadRequest("no such person".into()));
+    }
+    db.execute(
+        "INSERT INTO extensions (user_id, day, grp, minutes, note, created_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            owner,
+            body.day.to_string(),
+            group,
+            body.minutes,
+            body.note.trim(),
+            approver.id,
+            now()
+        ],
+    )?;
+    let id = db.last_insert_rowid();
+    if owner != approver.id {
+        let targets = push::targets(&db, Topic::Requests, Audience::User(owner))?;
+        drop(db);
+        push::send(
+            &state,
+            targets,
+            Message {
+                title: format!("{} more minutes for {group}", body.minutes),
+                body: decision_body(&approver, &body.note, "For today.".into()),
+                url: "/".into(),
+                tag: format!("extension-{id}"),
+            },
+        );
+    }
+    Ok(Json(json!({ "id": id })))
+}
+
+/// More time given, newest first, optionally for one person or a range.
+async fn list_extensions(
+    State(state): State<Shared>,
+    _: User,
+    Query(range): Query<Range>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let today = chrono::Utc::now().date_naive();
+    let to = range.to.unwrap_or(today + chrono::Duration::days(1));
+    let from = range
+        .from
+        .unwrap_or_else(|| to - chrono::Duration::days(30));
+    let db = state.db();
+    let mut statement = db.prepare(
+        "SELECT e.id, e.user_id, o.name, e.day, e.grp, e.minutes, e.note, b.name, e.created_at
+         FROM extensions e JOIN users o ON o.id = e.user_id JOIN users b ON b.id = e.created_by
+         WHERE e.day >= ?1 AND e.day <= ?2 AND (?3 IS NULL OR e.user_id = ?3)
+         ORDER BY e.id DESC",
+    )?;
+    let rows = statement
+        .query_map(
+            params![from.to_string(), to.to_string(), range.user],
+            |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "user_id": row.get::<_, i64>(1)?,
+                    "user": row.get::<_, String>(2)?,
+                    "day": row.get::<_, String>(3)?,
+                    "group": row.get::<_, String>(4)?,
+                    "minutes": row.get::<_, i64>(5)?,
+                    "note": row.get::<_, String>(6)?,
+                    "by": row.get::<_, String>(7)?,
+                    "created_at": row.get::<_, i64>(8)?,
+                }))
+            },
+        )?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(rows))
 }
 
 /// Limit notices older than this when they arrive aren't worth a ping.

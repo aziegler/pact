@@ -1,5 +1,7 @@
 //! Proposed changes, each described as what it would change.
 
+use std::collections::BTreeMap;
+
 use dioxus::prelude::*;
 use serde_json::Value;
 
@@ -10,8 +12,18 @@ use crate::{Failure, use_me};
 #[component]
 pub fn Requests() -> Element {
     let mut data = use_resource(|| async {
-        let current = api::config().await?;
         let requests = api::get::<Vec<ChangeRequest>>("/api/requests").await?;
+        // Each pending request is compared with its author's rules in force.
+        let mut current = BTreeMap::new();
+        for owner in requests
+            .iter()
+            .filter(|r| r.status == "pending")
+            .filter_map(|r| r.user_id)
+        {
+            if let std::collections::btree_map::Entry::Vacant(slot) = current.entry(owner) {
+                slot.insert(api::config_of(owner).await?);
+            }
+        }
         Ok::<_, api::ApiError>((current, requests))
     });
     let (current, requests) = match &*data.read() {
@@ -19,10 +31,18 @@ pub fn Requests() -> Element {
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
         Some(Ok(data)) => data.clone(),
     };
-    let current_version = current.as_ref().map(|c| c.version);
-    let current_rules = current
-        .map(|c| serde_json::to_value(c.rules).unwrap_or(Value::Null))
-        .unwrap_or(Value::Null);
+    let in_force = move |request: &ChangeRequest| {
+        let config = request
+            .user_id
+            .and_then(|owner| current.get(&owner).cloned().flatten());
+        (
+            config
+                .as_ref()
+                .map(|c| serde_json::to_value(&c.rules).unwrap_or(Value::Null))
+                .unwrap_or(Value::Null),
+            config.map(|c| c.version),
+        )
+    };
     let (pending, decided): (Vec<_>, Vec<_>) =
         requests.into_iter().partition(|r| r.status == "pending");
 
@@ -35,9 +55,9 @@ pub fn Requests() -> Element {
         for request in pending {
             RequestCard {
                 key: "{request.id}",
+                current_rules: in_force(&request).0,
+                current_version: in_force(&request).1,
                 request,
-                current_rules: current_rules.clone(),
-                current_version,
                 on_decided: move |_| data.restart(),
             }
         }
@@ -46,9 +66,9 @@ pub fn Requests() -> Element {
             for request in decided.into_iter().take(20) {
                 RequestCard {
                     key: "{request.id}",
+                    current_rules: Value::Null,
+                    current_version: None,
                     request,
-                    current_rules: current_rules.clone(),
-                    current_version,
                     on_decided: move |_| data.restart(),
                 }
             }

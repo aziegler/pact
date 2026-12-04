@@ -169,6 +169,9 @@ pub struct Ledger {
     /// server last said. Budgets are shared, so they count too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub others: BTreeMap<String, u64>,
+    /// Extra seconds granted for this day, per group ("more time").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, u64>,
     /// Seconds per program on this device: the one in use, and those of
     /// groups counted whenever open.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -194,6 +197,7 @@ impl Ledger {
             day,
             seconds: BTreeMap::new(),
             others: BTreeMap::new(),
+            extra: BTreeMap::new(),
             apps: BTreeMap::new(),
             warned: BTreeMap::new(),
             announced: BTreeSet::new(),
@@ -234,6 +238,23 @@ impl Ledger {
         self.own(group) + self.others.get(group).copied().unwrap_or(0)
     }
 
+    /// Extra seconds granted today for `group`.
+    pub fn extra(&self, group: &str) -> u64 {
+        self.extra.get(group).copied().unwrap_or(0)
+    }
+
+    /// Takes the extra time granted today. A group given more time after
+    /// its limit was reached is warned and announced afresh.
+    pub fn set_extra(&mut self, extra: BTreeMap<String, u64>) {
+        for (group, &seconds) in &extra {
+            if seconds > self.extra(group) {
+                self.announced.remove(group);
+                self.warned.remove(group);
+            }
+        }
+        self.extra = extra;
+    }
+
     /// This device's time only.
     pub fn own(&self, group: &str) -> u64 {
         self.seconds.get(group).copied().unwrap_or(0)
@@ -246,15 +267,17 @@ impl Ledger {
         for group in &limits.groups {
             let used = self.used(&group.name);
             let in_use = active.contains(&group.name);
+            let extra = self.extra(&group.name);
+            let limit = group.limit_seconds() + extra;
 
-            if used >= group.limit_seconds() {
+            if used >= limit {
                 if in_use && self.announced.insert(group.name.clone()) {
                     review.notices.push(Notice::LimitReached {
                         group: group.name.clone(),
                         grace_minutes: group.grace_minutes,
                     });
                 }
-                if used >= group.close_seconds() {
+                if used >= group.close_seconds() + extra {
                     review.closed.push(group.name.clone());
                 }
                 continue;
@@ -263,7 +286,7 @@ impl Ledger {
             if !in_use {
                 continue;
             }
-            let remaining = group.limit_seconds() - used;
+            let remaining = limit - used;
             let Some(threshold) = group
                 .warn_minutes
                 .iter()
@@ -549,5 +572,31 @@ mod tests {
         // Known ones keep counting under their own name.
         ledger.add_app("firefox", 1);
         assert_eq!(ledger.apps["firefox"], 6);
+    }
+
+    #[test]
+    fn more_time_reopens_a_group_and_warns_again() {
+        let limits = limits(vec![group("Games", 30, 0)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(30));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+
+        ledger.set_extra([("Games".to_owned(), minutes(20))].into());
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert!(review.closed.is_empty());
+        ledger.add("Games", minutes(16));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(
+            review.notices,
+            vec![Notice::Warning {
+                group: "Games".into(),
+                minutes_left: 4
+            }]
+        );
+        ledger.add("Games", minutes(4));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+        assert!(matches!(review.notices[0], Notice::LimitReached { .. }));
     }
 }

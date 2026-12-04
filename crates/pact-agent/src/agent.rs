@@ -535,6 +535,19 @@ impl<P: Platform> Agent<P> {
         {
             self.state.ledger.others = others.seconds;
         }
+        if let Some(extra) = answer.extra
+            && extra.day == self.state.ledger.day
+        {
+            for (group, &seconds) in &extra.seconds {
+                if seconds > self.state.ledger.extra(group) {
+                    self.log(&format!(
+                        "{} more minutes for {group} today",
+                        (seconds - self.state.ledger.extra(group)) / 60
+                    ));
+                }
+            }
+            self.state.ledger.set_extra(extra.seconds);
+        }
     }
 
     fn save(&mut self, unix: i64) {

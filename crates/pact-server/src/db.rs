@@ -90,6 +90,19 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- More time: extra minutes for one person, group and day.
+CREATE TABLE IF NOT EXISTS extensions (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users (id),
+    day        TEXT NOT NULL,
+    grp        TEXT NOT NULL,
+    minutes    INTEGER NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_by INTEGER NOT NULL REFERENCES users (id),
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS extensions_day ON extensions (user_id, day);
+
 -- Browsers and phones that turned notifications on.
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     id         INTEGER PRIMARY KEY,
@@ -111,7 +124,22 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "events", "kind", "TEXT NOT NULL DEFAULT 'info'")?;
     // A pairing code, while one is waiting to be used: its hash, and until when.
     add_column(db, "devices", "pair_hash", "TEXT")?;
-    add_column(db, "devices", "pair_expires", "INTEGER")
+    add_column(db, "devices", "pair_expires", "INTEGER")?;
+    // Rules, devices and requests belong to a person. Before, there was one
+    // set of rules for everyone: it goes to the first approver.
+    add_column(db, "configs", "user_id", "INTEGER REFERENCES users (id)")?;
+    add_column(db, "devices", "user_id", "INTEGER REFERENCES users (id)")?;
+    add_column(db, "requests", "user_id", "INTEGER REFERENCES users (id)")?;
+    for table in ["configs", "devices", "requests"] {
+        db.execute(
+            &format!(
+                "UPDATE {table} SET user_id = (SELECT min(id) FROM users WHERE role = 'approver')
+                 WHERE user_id IS NULL"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn add_column(
@@ -193,13 +221,33 @@ pub fn user_from_row(row: &rusqlite::Row) -> rusqlite::Result<User> {
 }
 
 /// The latest signed config: its version and signed text.
-pub fn latest_config(db: &Connection) -> rusqlite::Result<Option<(u64, String, String)>> {
+/// A person's rules in force: version, config and signed text.
+pub fn latest_config(
+    db: &Connection,
+    user: i64,
+) -> rusqlite::Result<Option<(u64, String, String)>> {
     db.query_row(
-        "SELECT version, config_json, signed FROM configs ORDER BY version DESC LIMIT 1",
-        [],
+        "SELECT version, config_json, signed FROM configs WHERE user_id = ?1
+         ORDER BY version DESC LIMIT 1",
+        [user],
         |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?, row.get(2)?)),
     )
     .optional()
+}
+
+/// The highest version signed for anyone. Versions count across people, so
+/// a device moved from one person to another always gets a higher one.
+pub fn highest_version(db: &Connection) -> rusqlite::Result<u64> {
+    db.query_row("SELECT coalesce(max(version), 0) FROM configs", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map(|v| v as u64)
+}
+
+pub fn user_exists(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    db.query_row("SELECT 1 FROM users WHERE id = ?1", [id], |_| Ok(()))
+        .optional()
+        .map(|found| found.is_some())
 }
 
 pub fn add_event(

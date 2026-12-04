@@ -40,6 +40,33 @@ enum Route {
 /// Who is logged in, shared with every page. `None` shows the login form.
 pub type Session = Signal<Option<Me>>;
 
+/// Whose rules and usage the pages show, and everyone there is.
+#[derive(Clone, Copy)]
+pub struct Viewing {
+    pub user: Signal<i64>,
+    pub people: Signal<Vec<Me>>,
+}
+
+impl Viewing {
+    pub fn id(&self) -> i64 {
+        (self.user)()
+    }
+
+    pub fn name(&self) -> String {
+        let id = self.id();
+        self.people
+            .read()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub fn use_viewing() -> Viewing {
+    use_context()
+}
+
 pub fn use_me() -> Me {
     let session: Session = use_context();
     session
@@ -89,6 +116,22 @@ fn Shell() -> Element {
     } else {
         "member"
     };
+    let my_id = me.id;
+    let viewing = use_context_provider(|| Viewing {
+        user: Signal::new(my_id),
+        people: Signal::new(Vec::new()),
+    });
+    let people = use_resource(|| async { api::get::<Vec<Me>>("/api/users").await });
+    use_effect(move || {
+        if let Some(Ok(list)) = &*people.read() {
+            let mut list = list.clone();
+            list.sort_by_key(|p| p.id != my_id);
+            let mut target = viewing.people;
+            target.set(list);
+        }
+    });
+    let everyone = viewing.people.read().clone();
+    let mut chosen = viewing.user;
     rsx! {
         header { class: "top",
             div { class: "brand", "Pact" }
@@ -106,7 +149,24 @@ fn Shell() -> Element {
                 button { class: "link", onclick: logout, "Log out" }
             }
         }
-        main { Outlet::<Route> {} }
+        if everyone.len() > 1 {
+            div { class: "people",
+                for person in everyone {
+                    button {
+                        key: "{person.id}",
+                        class: if person.id == chosen() { "person active" } else { "person" },
+                        onclick: move |_| chosen.set(person.id),
+                        if person.id == my_id { "Me" } else { "{person.name}" }
+                    }
+                }
+            }
+        }
+        // Remounted for each person, so every page loads their data.
+        {
+            rsx! {
+                main { key: "{chosen}", Outlet::<Route> {} }
+            }
+        }
     }
 }
 

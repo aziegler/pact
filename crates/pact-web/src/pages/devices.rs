@@ -1,14 +1,16 @@
-//! Enrolled devices. The approver adds them (getting a pairing code to type
-//! on the device), makes new codes, and revokes them. The device programs can
-//! be downloaded here.
+//! Enrolled devices, everyone's. The approver adds them for someone (getting
+//! a pairing code to type on the device), gives them to someone else, makes
+//! new codes, and revokes them. The device programs can be downloaded here.
+
+use std::collections::BTreeMap;
 
 use dioxus::document::eval;
 use dioxus::prelude::*;
 
 use super::overview::DeviceStatus;
-use crate::api::{self, Device, Downloads, NewDevice, Pairing};
+use crate::api::{self, ConfigVersion, Device, Downloads, NewDevice, Pairing};
 use crate::util::{local, when};
-use crate::{Failure, use_me};
+use crate::{Failure, use_me, use_viewing};
 
 /// What to show after adding a device or making a new code.
 #[derive(Clone, PartialEq)]
@@ -23,8 +25,17 @@ struct Code {
 #[component]
 pub fn Devices() -> Element {
     let me = use_me();
+    let viewing = use_viewing();
+    let people = viewing.people.read().clone();
     let mut data = use_resource(|| async {
-        let current = api::config().await?.map(|c| c.version);
+        // The latest version of each person's rules.
+        let mut current: BTreeMap<i64, u64> = BTreeMap::new();
+        for v in api::get::<Vec<ConfigVersion>>("/api/configs").await? {
+            if let Some(owner) = v.user_id {
+                let latest = current.entry(owner).or_default();
+                *latest = (*latest).max(v.version);
+            }
+        }
         let devices = api::get::<Vec<Device>>("/api/devices").await?;
         Ok::<_, api::ApiError>((current, devices))
     });
@@ -52,7 +63,20 @@ pub fn Devices() -> Element {
             ul { class: "plain",
                 for device in active {
                     div { key: "{device.id}", class: "device-row",
-                        DeviceStatus { device: device.clone(), current }
+                        DeviceStatus {
+                            device: device.clone(),
+                            current: device.user_id.and_then(|u| current.get(&u).copied()),
+                        }
+                        if me.is_approver() && people.len() > 1 {
+                            OwnerPicker {
+                                id: device.id,
+                                owner: device.user_id,
+                                people: people.clone(),
+                                on_done: move |_| data.restart(),
+                            }
+                        } else if let Some(owner) = &device.user {
+                            span { class: "chip", "{owner}" }
+                        }
                         span { class: "muted small", "added {when(device.created_at)}" }
                         if let Some(until) = device.pairing_until {
                             span { class: "chip", "code valid until {clock(until)}" }
@@ -88,6 +112,8 @@ pub fn Devices() -> Element {
         }
         if me.is_approver() {
             AddDevice {
+                people: people.clone(),
+                owner: viewing.id(),
                 on_added: move |code| {
                     shown.set(Some(code));
                     data.restart();
@@ -266,12 +292,13 @@ fn RevokeButton(id: i64, name: String, on_done: EventHandler<()>) -> Element {
 }
 
 #[component]
-fn AddDevice(on_added: EventHandler<Code>) -> Element {
+fn AddDevice(people: Vec<api::Me>, owner: i64, on_added: EventHandler<Code>) -> Element {
     let mut name = use_signal(String::new);
+    let mut user = use_signal(|| owner);
     let mut error = use_signal(|| None::<String>);
     let add = move |event: FormEvent| async move {
         event.prevent_default();
-        let body = serde_json::json!({ "name": name().trim() });
+        let body = serde_json::json!({ "name": name().trim(), "user": user() });
         match api::post::<_, NewDevice>("/api/devices", &body).await {
             Ok(created) => {
                 let device = name().trim().to_owned();
@@ -292,11 +319,71 @@ fn AddDevice(on_added: EventHandler<Code>) -> Element {
             h2 { "Add a device" }
             form { class: "inline", onsubmit: add,
                 input { placeholder: "Name, such as Gaming PC", value: "{name}", oninput: move |e| name.set(e.value()) }
+                if people.len() > 1 {
+                    label { class: "inline",
+                        "for"
+                        select {
+                            onchange: move |e| {
+                                if let Ok(id) = e.value().parse() {
+                                    user.set(id);
+                                }
+                            },
+                            for person in people.iter() {
+                                option {
+                                    key: "{person.id}",
+                                    value: "{person.id}",
+                                    selected: user() == person.id,
+                                    "{person.name}"
+                                }
+                            }
+                        }
+                    }
+                }
                 button { r#type: "submit", class: "primary", disabled: name().trim().is_empty(), "Add" }
             }
             if let Some(message) = error() {
                 p { class: "error", "{message}" }
             }
+        }
+    }
+}
+
+/// Whose rules a device follows. Changing it sends that person's rules to
+/// the device at its next check.
+#[component]
+fn OwnerPicker(
+    id: i64,
+    owner: Option<i64>,
+    people: Vec<api::Me>,
+    on_done: EventHandler<()>,
+) -> Element {
+    let mut error = use_signal(|| None::<String>);
+    rsx! {
+        select {
+            class: "owner",
+            title: "Whose rules it follows",
+            onchange: move |e| async move {
+                let Ok(user) = e.value().parse::<i64>() else { return };
+                let body = serde_json::json!({ "user": user });
+                match api::put::<_, ()>(&format!("/api/devices/{id}"), &body).await {
+                    Ok(()) => {
+                        error.set(None);
+                        on_done.call(());
+                    }
+                    Err(e) => error.set(Some(e.to_string())),
+                }
+            },
+            for person in people.iter() {
+                option {
+                    key: "{person.id}",
+                    value: "{person.id}",
+                    selected: owner == Some(person.id),
+                    "{person.name}"
+                }
+            }
+        }
+        if let Some(message) = error() {
+            span { class: "error", "{message}" }
         }
     }
 }
