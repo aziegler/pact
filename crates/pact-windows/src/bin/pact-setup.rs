@@ -23,12 +23,13 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use pact_agent::Paths;
     use pact_agent::State;
     use pact_agent::sync::Settings;
     use pact_core::verify_removal;
     use pact_windows::{
-        BUILT_IN_SERVER, HELPER_EXE, SERVICE_EXE, SERVICE_NAME, data_dir, load_config, paths,
-        program_dir, public_key, removal_token_path, wide, write_atomic,
+        BUILT_IN_SERVER, HELPER_EXE, SERVICE_EXE, SERVICE_NAME, load_config, paths, program_dir,
+        public_key, removal_token_path, user, wide, write_atomic,
     };
     use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -49,6 +50,12 @@ usage (from a terminal opened as administrator):
   pact-setup apply <config.signed.json>    apply a newer signed config
   pact-setup remove <removal.token>        uninstall with a signed token
   pact-setup status                        show the current state
+
+Without administrator rights, for this Windows account only (easy to stop,
+but stopping shows on the dashboard):
+  pact-setup install --user <server-url> <code>
+  pact-setup enroll --user <server-url> <code>
+  pact-setup uninstall --user
 
 <code> is the pairing code from the dashboard's Devices page, or a device token.";
 
@@ -86,6 +93,9 @@ usage (from a terminal opened as administrator):
             return;
         }
         let result = match args.as_slice() {
+            ["install", "--user", server, code] => install_user(server, code),
+            ["enroll", "--user", server, code] => enroll_user(server, code),
+            ["uninstall", "--user"] => uninstall_user(),
             ["install", server, code] => install(Source::Server { server, code }),
             ["install", config] => install(Source::File(Path::new(config))),
             ["enroll", server, code] => enroll(server, code),
@@ -107,16 +117,61 @@ usage (from a terminal opened as administrator):
     /// pairing code, and installs, or moves an installed PC to that server.
     fn interactive() -> Result<(), Box<dyn Error>> {
         // SAFETY: takes no arguments.
-        if !unsafe { IsUserAnAdmin() }.as_bool() {
-            return run_as_administrator();
+        let admin = unsafe { IsUserAnAdmin() }.as_bool();
+        let installed = machine_installed();
+        if !admin {
+            println!("Pact setup\n");
+            if user::installed() {
+                println!(
+                    "Pact is installed for this Windows account. Enter a code to move it to a server.\n"
+                );
+                let (server, code) = ask_server_and_code()?;
+                println!();
+                return enroll_user(&server, &code);
+            }
+            if installed {
+                // Only an administrator can change it.
+                return run_as_administrator();
+            }
+            println!("How should Pact be installed?\n");
+            println!("  1. For the whole PC. Needs an administrator's password once.");
+            println!("     Hard to stop on a whim: the best choice when you can.");
+            println!("  2. For this Windows account only. No administrator needed.");
+            println!("     Can be ended from Task Manager, but that shows on the dashboard.\n");
+            loop {
+                match ask("Choose 1 or 2: ")?.as_str() {
+                    "1" => return run_as_administrator(),
+                    "2" => break,
+                    _ => {}
+                }
+            }
+            let (server, code) = ask_server_and_code()?;
+            println!();
+            return install_user(&server, &code);
         }
         println!("Pact setup\n");
-        let installed = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .and_then(|m| m.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS))
-            .is_ok();
         if installed {
             println!("Pact is already installed. Enter a code to move it to a server.\n");
         }
+        let (server, code) = ask_server_and_code()?;
+        println!();
+        if installed {
+            enroll(&server, &code)
+        } else {
+            install(Source::Server {
+                server: &server,
+                code: &code,
+            })
+        }
+    }
+
+    fn machine_installed() -> bool {
+        ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .and_then(|m| m.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS))
+            .is_ok()
+    }
+
+    fn ask_server_and_code() -> Result<(String, String), Box<dyn Error>> {
         let server = if BUILT_IN_SERVER.is_empty() {
             ask("Server address (https://...): ")?
         } else {
@@ -128,15 +183,7 @@ usage (from a terminal opened as administrator):
             }
         };
         let code = ask("Pairing code, from the dashboard's Devices page: ")?;
-        println!();
-        if installed {
-            enroll(&server, &code)
-        } else {
-            install(Source::Server {
-                server: &server,
-                code: &code,
-            })
-        }
+        Ok((server, code))
     }
 
     fn ask(question: &str) -> Result<String, Box<dyn Error>> {
@@ -196,6 +243,13 @@ usage (from a terminal opened as administrator):
         {
             return Err(
                 "Pact is already installed: use `enroll` to change its server, or `status`".into(),
+            );
+        }
+        if user::installed() {
+            return Err(
+                "Pact is installed for this Windows account: remove that first with \
+                 `pact-setup uninstall --user`, so time isn't counted twice"
+                    .into(),
             );
         }
         let here = std::env::current_exe()?
@@ -272,15 +326,15 @@ usage (from a terminal opened as administrator):
             None => println!("Pact is installed and running, without a server."),
             Some((_, name)) => {
                 println!("Pact is installed and running, as {name:?} on the server.");
-                wait_for_rules();
+                wait_for_rules(&paths);
             }
         }
         Ok(())
     }
 
-    /// Waits a little for the service to fetch its first rules.
-    fn wait_for_rules() {
-        let path = paths().active_config();
+    /// Waits a little for Pact to fetch its first rules.
+    fn wait_for_rules(paths: &Paths) {
+        let path = paths.active_config();
         let deadline = Instant::now() + WAIT_FOR_RULES;
         while Instant::now() < deadline {
             if let Ok(config) = load_config(&path) {
@@ -308,6 +362,109 @@ usage (from a terminal opened as administrator):
         println!(
             "Pact now reports to {} as {name:?}. It switches within 10 seconds.",
             settings.server
+        );
+        Ok(())
+    }
+
+    /// Installs `pact-user.exe` for this account: it starts at every login.
+    fn install_user(server: &str, code: &str) -> Result<(), Box<dyn Error>> {
+        public_key()?;
+        if machine_installed() {
+            return Err("Pact is already installed for the whole PC".into());
+        }
+        if user::installed() {
+            return Err("Pact is already installed for this account: use `enroll --user`".into());
+        }
+        let here = std::env::current_exe()?
+            .parent()
+            .ok_or("could not find the folder of pact-setup")?
+            .to_path_buf();
+        if !here.join(user::USER_EXE).exists() {
+            return Err(format!("{} must be next to pact-setup", user::USER_EXE).into());
+        }
+        let (settings, name) = pact_agent::sync::enroll(server, code)?;
+
+        let programs = user::program_dir();
+        fs::create_dir_all(&programs)?;
+        let exe = programs.join(user::USER_EXE);
+        fs::copy(here.join(user::USER_EXE), &exe)?;
+        let paths = user::paths();
+        fs::create_dir_all(&paths.dir)?;
+        write_atomic(&paths.settings(), &serde_json::to_string_pretty(&settings)?)?;
+        let today = pact_core::Limits::default().day_of(chrono::Local::now().naive_local());
+        let (mut state, _) = State::load(&paths.state(), today);
+        state.device_name = Some(name.clone());
+        state.save(&paths.state())?;
+
+        let command = format!("\"{}\"", exe.display());
+        run(
+            "reg.exe",
+            &[
+                "add",
+                user::RUN_KEY,
+                "/v",
+                user::RUN_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &command,
+                "/f",
+            ],
+        )?;
+        Command::new(&exe).spawn()?;
+        println!("Pact is installed for this account and running, as {name:?} on the server.");
+        println!("It starts at every login.");
+        wait_for_rules(&paths);
+        Ok(())
+    }
+
+    fn enroll_user(server: &str, code: &str) -> Result<(), Box<dyn Error>> {
+        if !user::installed() {
+            return Err("Pact isn't installed for this account: use `install --user`".into());
+        }
+        let (settings, name) = pact_agent::sync::enroll(server, code)?;
+        write_atomic(
+            &user::paths().settings(),
+            &serde_json::to_string_pretty(&settings)?,
+        )?;
+        println!(
+            "Pact now reports to {} as {name:?}. It switches within 10 seconds.",
+            settings.server
+        );
+        Ok(())
+    }
+
+    /// Asks the running program to report that it's stopping and end, then
+    /// removes it from startup and deletes it. The data folder stays.
+    fn uninstall_user() -> Result<(), Box<dyn Error>> {
+        if !user::installed() {
+            return Err("Pact isn't installed for this account".into());
+        }
+        let request = user::stop_request();
+        fs::write(&request, "stop")?;
+        let deadline = Instant::now() + WAIT_FOR_SERVICE;
+        while request.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+        }
+        // It wasn't running, or didn't answer in time.
+        let _ = fs::remove_file(&request);
+        let _ = run(
+            "reg.exe",
+            &["delete", user::RUN_KEY, "/v", user::RUN_VALUE, "/f"],
+        );
+        // The program may take a moment to let go of its file.
+        let mut removed = fs::remove_dir_all(user::program_dir());
+        for _ in 0..10 {
+            if removed.is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            removed = fs::remove_dir_all(user::program_dir());
+        }
+        removed.map_err(|e| format!("could not delete {}: {e}", user::program_dir().display()))?;
+        println!(
+            "Pact is removed for this account. Its data stays in {}.",
+            user::data_dir().display()
         );
         Ok(())
     }
@@ -423,21 +580,32 @@ usage (from a terminal opened as administrator):
             .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
             .and_then(|service| service.query_status())
             .map(|status| status.current_state);
+        let key = public_key()?;
         match state {
-            Ok(ServiceState::Running) => println!("service: running"),
-            Ok(other) => println!("service: {other:?}"),
-            Err(_) => println!("service: not installed"),
+            Ok(state) => {
+                match state {
+                    ServiceState::Running => println!("for the whole PC: running"),
+                    other => println!("for the whole PC: {other:?}"),
+                }
+                print_status(&paths(), &key);
+            }
+            Err(_) if user::installed() => {
+                println!("for this Windows account only");
+                print_status(&user::paths(), &key);
+            }
+            Err(_) => println!("Pact isn't installed"),
         }
-        let paths = paths();
-        print!("{}", pact_agent::status_text(&paths, &public_key()?));
+        Ok(())
+    }
 
+    fn print_status(paths: &Paths, key: &pact_core::signed_key::VerifyingKey) {
+        print!("{}", pact_agent::status_text(paths, key));
         if let Ok(log) = fs::read_to_string(paths.log()) {
-            println!("\nrecent log ({}):", data_dir().join("agent.log").display());
+            println!("\nrecent log ({}):", paths.log().display());
             let lines: Vec<&str> = log.lines().collect();
             for line in &lines[lines.len().saturating_sub(15)..] {
                 println!("  {line}");
             }
         }
-        Ok(())
     }
 }

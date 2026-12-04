@@ -8,6 +8,10 @@ use pact_agent::{Paths, State};
 use pact_core::signed_key::VerifyingKey;
 use pact_core::{Config, public_key_from_text, verify_config};
 
+pub mod processes;
+pub mod session;
+pub mod user;
+
 pub use pact_agent::{log_to, write_atomic};
 pub use pact_core::Sample;
 

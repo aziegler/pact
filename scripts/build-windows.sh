@@ -20,7 +20,7 @@ target=x86_64-pc-windows-gnu
 cargo build --release -p pact-windows --target "$target"
 
 mkdir -p dist
-for exe in pact-service pact-helper pact-setup; do
+for exe in pact-service pact-helper pact-setup pact-user; do
     cp "target/$target/release/$exe.exe" dist/
 done
 ls -l dist

@@ -17,26 +17,15 @@ fn main() {
 mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use pact_core::{Config, Warning, WarningTracker};
-    use pact_windows::{SAMPLE_PIPE, Sample, device_name, load_config, log_to, paths, wide};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-    use windows::Win32::System::Shutdown::LockWorkStation;
-    use windows::Win32::System::SystemInformation::GetTickCount;
-    use windows::Win32::System::Threading::{
-        CreateMutexW, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW, WaitForSingleObject,
-    };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-        MB_TOPMOST, MessageBoxW,
-    };
-    use windows::core::{PCWSTR, PWSTR, w};
+    use pact_windows::{SAMPLE_PIPE, device_name, load_config, log_to, paths, session};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+    use windows::core::w;
 
     const TICK: Duration = Duration::from_secs(1);
     const CONFIG_RELOAD: Duration = Duration::from_secs(5);
@@ -53,7 +42,7 @@ mod imp {
         let mut reporter = Reporter::default();
 
         loop {
-            reporter.send(&sample());
+            reporter.send(&session::sample());
 
             if last_reload.is_none_or(|at| at.elapsed() >= CONFIG_RELOAD) {
                 last_reload = Some(Instant::now());
@@ -95,7 +84,7 @@ mod imp {
     }
 
     impl Reporter {
-        fn send(&mut self, sample: &Sample) {
+        fn send(&mut self, sample: &pact_windows::Sample) {
             if self.pipe.is_none() {
                 self.pipe = OpenOptions::new().write(true).open(SAMPLE_PIPE).ok();
             }
@@ -104,62 +93,6 @@ mod imp {
             {
                 self.pipe = None;
             }
-        }
-    }
-
-    fn sample() -> Sample {
-        Sample {
-            foreground_exe: foreground_exe().unwrap_or_default(),
-            idle_seconds: idle_seconds(),
-        }
-    }
-
-    /// The file name of the program whose window is in front.
-    fn foreground_exe() -> Option<String> {
-        // SAFETY: the window handle is only used to look up its process id,
-        // the process handle is checked and closed, and the buffer and its
-        // length match.
-        unsafe {
-            let window = GetForegroundWindow();
-            if window.is_invalid() {
-                return None;
-            }
-            let mut pid = 0;
-            GetWindowThreadProcessId(window, Some(&mut pid));
-            if pid == 0 {
-                return None;
-            }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buffer = [0u16; 1024];
-            let mut length = buffer.len() as u32;
-            let named = QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &mut length,
-            );
-            let _ = CloseHandle(process);
-            named.ok()?;
-            let path = String::from_utf16_lossy(&buffer[..length as usize]);
-            Path::new(&path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        }
-    }
-
-    /// Seconds since the last keyboard or mouse input in this session.
-    fn idle_seconds() -> u64 {
-        let mut info = LASTINPUTINFO {
-            cbSize: size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        // SAFETY: `info` is a valid, correctly sized out structure.
-        unsafe {
-            if !GetLastInputInfo(&mut info).as_bool() {
-                return 0;
-            }
-            // Both are milliseconds since boot and wrap every 49.7 days.
-            u64::from(GetTickCount().wrapping_sub(info.dwTime)) / 1000
         }
     }
 
@@ -199,35 +132,18 @@ mod imp {
     }
 
     fn lock() {
-        // SAFETY: LockWorkStation takes no arguments.
-        if let Err(error) = unsafe { LockWorkStation() } {
+        if let Err(error) = session::lock() {
             log(&format!("lock failed: {error}"));
         }
     }
 
-    /// On its own thread: the dialog blocks until dismissed, and an ignored
-    /// warning must not hold up the lock.
     fn show_warning(warning: Warning) {
-        thread::spawn(move || {
-            let minutes = warning.minutes_left;
-            let unit = if minutes == 1 { "minute" } else { "minutes" };
-            let text = wide(&format!(
-                "Night mode starts in {minutes} {unit}, at {}.\n\nThis PC will lock then.",
-                warning.starts_at.format("%H:%M"),
-            ));
-            // SAFETY: `text` and the title outlive the call, and both are
-            // NUL-terminated.
-            unsafe {
-                // Dialogs can stay hidden behind full-screen games; sound can't.
-                let _ = MessageBeep(MB_ICONWARNING);
-                MessageBoxW(
-                    None,
-                    PCWSTR(text.as_ptr()),
-                    w!("Pact"),
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
-                );
-            }
-        });
+        let minutes = warning.minutes_left;
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        session::show(&format!(
+            "Night mode starts in {minutes} {unit}, at {}.\n\nThis PC will lock then.",
+            warning.starts_at.format("%H:%M"),
+        ));
     }
 
     /// The helper runs as the user and can't write to the service's folder.

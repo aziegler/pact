@@ -178,7 +178,9 @@ fn PairingCard(
                         "Copy pact-setup.exe, pact-service.exe and pact-helper.exe to the PC."
                     }
                 }
-                li { "Double-click pact-setup.exe, and accept Windows' administrator prompt." }
+                li {
+                    "Double-click pact-setup.exe. With an administrator's password, accept Windows' prompt: Pact then covers the whole PC and is hard to stop. Without one, choose \"this Windows account only\"."
+                }
                 li { "Press Enter to keep the server address, then type the code." }
             }
             h3 { "Linux" }

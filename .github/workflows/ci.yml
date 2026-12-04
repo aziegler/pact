@@ -73,7 +73,7 @@ jobs:
           cargo build --release --locked -p pact-windows --target x86_64-pc-windows-gnu
           cargo build --release --locked -p pact-linux --target x86_64-unknown-linux-musl
           mkdir -p out/devices
-          cp target/x86_64-pc-windows-gnu/release/pact-{service,helper,setup}.exe out/devices/
+          cp target/x86_64-pc-windows-gnu/release/pact-{service,helper,setup,user}.exe out/devices/
           cp target/x86_64-unknown-linux-musl/release/pact-linux out/devices/
       - uses: actions/upload-artifact@v7
         if: env.PACT_PUBLIC_KEY != ''
@@ -90,7 +90,7 @@ jobs:
           if [[ -d out/devices ]]; then
             downloads=out/server/web/downloads
             mkdir -p "$downloads"
-            (cd out/devices && zip -q -j "$OLDPWD/$downloads/pact-windows.zip" pact-setup.exe pact-service.exe pact-helper.exe)
+            (cd out/devices && zip -q -j "$OLDPWD/$downloads/pact-windows.zip" pact-setup.exe pact-service.exe pact-helper.exe pact-user.exe)
             cp out/devices/pact-linux "$downloads/"
             printf '{"files":[{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}]}\n' \
               "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")" \

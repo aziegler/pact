@@ -22,7 +22,8 @@ It's meant to make impulsive bypassing hard, not to be tamper-proof.
 | `pact-admin` | the approver's machine | Holds the private key, signs configs and removal tokens |
 | `pact-service.exe` | the PC, as SYSTEM | Runs `pact-agent`; keeps helpers alive, carries out removal |
 | `pact-helper.exe` | the PC, in each logged-in session | Says what's on screen; warns and locks at night |
-| `pact-setup.exe` | the PC, as administrator | Installs and enrolls, applies configs, removes, shows status |
+| `pact-setup.exe` | the PC | Installs and enrolls, applies configs, removes, shows status |
+| `pact-user.exe` | the PC, as the user, without administrator rights | `pact-agent` for one Windows account, when no administrator is at hand |
 | `pact-server` | the VPS | Accounts, rules, requests, device reports; signs configs |
 | `pact-web` | the browser | The dashboard, in Rust (Dioxus), served by `pact-server` |
 
@@ -72,6 +73,24 @@ pact-setup status
 
 A device moving to another server takes that server's first rules even if
 their version is lower, since each server counts from 1; the move is reported.
+
+**Without administrator rights**, such as on a school or work PC, setup offers
+"this Windows account only": it copies `pact-user.exe` to
+`%LOCALAPPDATA%\Programs\Pact` and starts it at every login of that account.
+It does everything the full install does (rules, counting, warnings, closing
+his own apps, night locks, reports) but, like the Linux version, can be ended
+from Task Manager or removed from startup. That shows on the dashboard: ending
+it as a task is reported as a problem, killing it shows as a gap, and logging
+out or shutting down is normal. Its data is in `%LOCALAPPDATA%\Pact`.
+
+```bat
+pact-setup install --user https://pact.example.org K7M4-QX2P
+pact-setup enroll --user https://pact.example.org K7M4-QX2P
+pact-setup uninstall --user
+```
+
+Programs run as administrator can't be closed from this account; that shows
+as "could not close".
 
 **Without a server**, sign rules on your machine from a copy of
 `examples/night.json`:
@@ -417,6 +436,19 @@ Save these rules on the dashboard; the PC takes them within a minute.
 | S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |
 | S4 | Shut the PC down and start it again | Today shows "Pact stopped: Windows is shutting down" as info, not a problem |
 | S5 | Unplug the network for a few minutes of use, then plug it back | The usage and events arrive afterwards |
+
+### Account-only tests
+
+On a standard Windows account, or by choosing 2 when setup asks:
+
+| # | Do this | Expect |
+|---|---|---|
+| U1 | Double-click `pact-setup.exe`, choose 2, type a code | Installed and running without any administrator prompt; the dashboard shows the PC reporting |
+| U2 | Use a group's app until its limit | Warnings with a beep, then the app closes |
+| U3 | A night window a few minutes away | Warnings, then the session locks, and locks again after unlocking |
+| U4 | Log out and back in, then shut down and start again | Pact starts by itself; both stops show as info, not problems |
+| U5 | End `pact-user.exe` in Task Manager's Details tab | A problem on the dashboard when it next starts: it wasn't running "without stopping normally" |
+| U6 | `pact-setup uninstall --user` | "Pact stopped: uninstalled with pact-setup" as a problem; gone from startup |
 
 ## Known limits
 
