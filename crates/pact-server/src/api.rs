@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use pact_core::signed_key::SigningKey;
 use pact_core::{Config, EventKind, Rules, sign_config};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -45,6 +45,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/devices", get(list_devices).post(create_device))
         .route("/api/devices/{id}", put(move_device))
         .route("/api/extensions", get(list_extensions).post(add_extension))
+        .route("/api/allowance", get(get_allowance))
+        .route("/api/users/{id}/allowance", put(set_allowance))
         .route("/api/devices/{id}/revoke", post(revoke_device))
         .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
@@ -150,6 +152,7 @@ fn warn_about_guessing(state: &Shared, name: &str) {
                 .into(),
             url: "/".into(),
             tag: format!("login-{name}"),
+            action: None,
         },
     );
 }
@@ -403,6 +406,7 @@ async fn create_request(
             },
             url: "/requests".into(),
             tag: format!("request-{id}"),
+            action: None,
         },
     );
     Ok(Json(json!({ "id": id })))
@@ -535,6 +539,7 @@ async fn approve_request(
         ),
         url: "/requests".into(),
         tag: String::new(),
+        action: None,
     };
     tell_decision(&state, &db, id, proposer, &user, message)?;
     Ok(Json(json!({ "version": version })))
@@ -558,6 +563,7 @@ async fn reject_request(
         body: decision_body(&user, &decision.note, "The rules stay as they are.".into()),
         url: "/requests".into(),
         tag: String::new(),
+        action: None,
     };
     tell_decision(&state, &db, id, proposer, &user, message)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1136,7 +1142,7 @@ async fn device_report(
     };
 
     transaction.commit()?;
-    for (topic, message) in report_notifications(&device.name, &notable, server_time) {
+    for (topic, message) in report_notifications(&device, &notable, server_time) {
         let targets = push::targets(&db, topic, Audience::All)?;
         push::send(&state, targets, message);
     }
@@ -1168,11 +1174,91 @@ struct NewExtension {
     note: String,
 }
 
-/// Approvers give more time to anyone, themselves included. Takes effect at
-/// each device's next report, within a minute.
+/// The Monday-to-Sunday week `day` is in.
+fn week_of(day: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let monday = day - chrono::Duration::days(i64::from(day.weekday().num_days_from_monday()));
+    (monday, monday + chrono::Duration::days(6))
+}
+
+/// A member's weekly allowance, and what they gave themselves that week.
+fn allowance(db: &Connection, user: i64, day: NaiveDate) -> ApiResult<(u32, u32)> {
+    let weekly: i64 = db
+        .query_row(
+            "SELECT weekly_extra_minutes FROM users WHERE id = ?1",
+            [user],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    let (from, to) = week_of(day);
+    let used: i64 = db.query_row(
+        "SELECT coalesce(sum(minutes), 0) FROM extensions
+         WHERE user_id = ?1 AND created_by = ?1 AND day >= ?2 AND day <= ?3",
+        params![user, from.to_string(), to.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok((weekly.max(0) as u32, used.max(0) as u32))
+}
+
+#[derive(Deserialize)]
+struct AllowanceQuery {
+    user: Option<i64>,
+    /// Any day of the week wanted; today by default.
+    day: Option<NaiveDate>,
+}
+
+async fn get_allowance(
+    State(state): State<Shared>,
+    user: User,
+    Query(query): Query<AllowanceQuery>,
+) -> ApiResult<Json<Value>> {
+    let who = query.user.unwrap_or(user.id);
+    let day = query.day.unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let (weekly, used) = allowance(&state.db(), who, day)?;
+    let (from, to) = week_of(day);
+    Ok(Json(json!({
+        "weekly_minutes": weekly,
+        "used_minutes": used,
+        "left_minutes": weekly.saturating_sub(used),
+        "from": from,
+        "to": to,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetAllowance {
+    weekly_minutes: u32,
+}
+
+async fn set_allowance(
+    State(state): State<Shared>,
+    _: Approver,
+    Path(id): Path<i64>,
+    Json(body): Json<SetAllowance>,
+) -> ApiResult<StatusCode> {
+    if body.weekly_minutes > 7 * MAX_EXTRA_MINUTES {
+        return Err(ApiError::BadRequest(
+            "that's more than a week can hold".into(),
+        ));
+    }
+    let changed = state.db().execute(
+        "UPDATE users SET weekly_extra_minutes = ?1 WHERE id = ?2",
+        params![body.weekly_minutes, id],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Approvers give more time to anyone, themselves included. Members give
+/// themselves time from their weekly allowance, for today only, and the
+/// approvers are told. Takes effect at each device's next report, within a
+/// minute.
 async fn add_extension(
     State(state): State<Shared>,
-    Approver(approver): Approver,
+    user: User,
     Json(body): Json<NewExtension>,
 ) -> ApiResult<Json<Value>> {
     if body.minutes == 0 || body.minutes > MAX_EXTRA_MINUTES {
@@ -1180,7 +1266,7 @@ async fn add_extension(
             "give between 1 and {MAX_EXTRA_MINUTES} minutes"
         )));
     }
-    let owner = body.user.unwrap_or(approver.id);
+    let owner = body.user.unwrap_or(user.id);
     let group = body.group.trim();
     if group.is_empty() {
         return Err(ApiError::BadRequest("which group?".into()));
@@ -1188,6 +1274,26 @@ async fn add_extension(
     let db = state.db();
     if !db::user_exists(&db, owner)? {
         return Err(ApiError::BadRequest("no such person".into()));
+    }
+    let approver = user.role == Role::Approver;
+    if !approver {
+        if owner != user.id {
+            return Err(ApiError::Forbidden);
+        }
+        // Today as the devices count it is within a day of the server's.
+        let today = chrono::Utc::now().date_naive();
+        if (body.day - today).num_days().abs() > 1 {
+            return Err(ApiError::BadRequest("more time is for today only".into()));
+        }
+        let (weekly, used) = allowance(&db, user.id, body.day)?;
+        let left = weekly.saturating_sub(used);
+        if body.minutes > left {
+            return Err(ApiError::BadRequest(if left == 0 {
+                "no more time left this week".into()
+            } else {
+                format!("only {left} minutes left this week")
+            }));
+        }
     }
     db.execute(
         "INSERT INTO extensions (user_id, day, grp, minutes, note, created_by, created_at)
@@ -1198,12 +1304,36 @@ async fn add_extension(
             group,
             body.minutes,
             body.note.trim(),
-            approver.id,
+            user.id,
             now()
         ],
     )?;
     let id = db.last_insert_rowid();
-    if owner != approver.id {
+    if !approver {
+        let targets = push::targets(
+            &db,
+            Topic::Requests,
+            Audience::Approvers { except: user.id },
+        )?;
+        drop(db);
+        push::send(
+            &state,
+            targets,
+            Message {
+                title: format!(
+                    "{} took {} more minutes for {group}",
+                    user.name, body.minutes
+                ),
+                body: match body.note.trim() {
+                    "" => "From their weekly allowance.".to_owned(),
+                    note => note.to_owned(),
+                },
+                url: format!("/?user={}", user.id),
+                tag: format!("extension-{id}"),
+                action: None,
+            },
+        );
+    } else if owner != user.id {
         let targets = push::targets(&db, Topic::Requests, Audience::User(owner))?;
         drop(db);
         push::send(
@@ -1211,9 +1341,10 @@ async fn add_extension(
             targets,
             Message {
                 title: format!("{} more minutes for {group}", body.minutes),
-                body: decision_body(&approver, &body.note, "For today.".into()),
+                body: decision_body(&user, &body.note, "For today.".into()),
                 url: "/".into(),
                 tag: format!("extension-{id}"),
+                action: None,
             },
         );
     }
@@ -1264,11 +1395,25 @@ const LIMIT_NOTICE_FRESH: i64 = 10 * 60;
 
 /// One notification for a report's problems, and one for its latest fresh
 /// limit notice.
+/// `text` made safe for a URL's query string.
+fn query_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn report_notifications(
-    device: &str,
+    device: &Device,
     notable: &[(EventKind, i64, String)],
     now: i64,
 ) -> Vec<(Topic, Message)> {
+    let owner = device.owner;
+    let device = device.name.as_str();
     let mut out = Vec::new();
     let problems: Vec<&(EventKind, i64, String)> = notable
         .iter()
@@ -1294,6 +1439,7 @@ fn report_notifications(
                 body,
                 url: "/".into(),
                 tag: format!("problem-{device}-{first_at}"),
+                action: None,
             },
         ));
     }
@@ -1302,13 +1448,22 @@ fn report_notifications(
         .rev()
         .find(|(kind, at, _)| *kind == EventKind::Limit && now - at <= LIMIT_NOTICE_FRESH)
     {
+        // Budget notices start with the group: "Games: 5 minutes left today."
+        let url = match message.split_once(": ") {
+            Some((group, _)) => format!("/?user={owner}&more={}", query_value(group)),
+            None => format!("/?user={owner}"),
+        };
         out.push((
             Topic::Limits,
             Message {
                 title: device.to_owned(),
                 body: message.clone(),
-                url: "/".into(),
+                url: url.clone(),
                 tag: format!("limit-{device}"),
+                action: Some(push::Action {
+                    title: "More time…".into(),
+                    url,
+                }),
             },
         ));
     }
@@ -1476,6 +1631,7 @@ async fn test_push(
             body: "Notifications work here.".into(),
             url: "/account".into(),
             tag: "test".into(),
+            action: None,
         },
     );
     Ok(StatusCode::NO_CONTENT)

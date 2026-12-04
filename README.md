@@ -143,6 +143,14 @@ How it behaves:
   anyone including themselves (Today page, "More time…"). Each of that
   person's devices takes it at its next report, within a minute, and a group
   that was closed reopens. It's capped at 12 hours per grant.
+- **His own more time:** an approver sets a weekly allowance for a member
+  (their Rules page, "More time"). The member then gives themselves time
+  from it on Today, for the current day only, and approvers get a
+  notification each time. Weeks start on Monday; time an approver gives
+  doesn't use the allowance.
+- Limit notifications have a **More time…** button (on browsers that show
+  buttons; elsewhere tapping the notification does the same): it opens
+  Today for that person with the group's choices ready.
 - Nothing counts during night mode.
 - Time is also kept per program, for the dashboard: the program in use
   (while someone is active), and programs of groups counted whenever open.
@@ -272,7 +280,8 @@ The API, all under `/api`:
 | `GET devices`, `POST devices`, `PUT devices/{id}`, `POST devices/{id}/pair`, `POST devices/{id}/revoke` | logged in / approver | Adding (for a `user`) shows the device token and a pairing code once; `PUT` gives it to another person; `pair` makes a new code |
 | `GET usage?from=&to=&user=`, `GET events?limit=&user=` | logged in | Totals per device, day and group; device events |
 | `GET apps?from=&to=&user=` | logged in | Time per device, day and program |
-| `GET extensions?from=&to=&user=`, `POST extensions` | logged in / approver | More time per person, day and group; the person is notified |
+| `GET extensions?from=&to=&user=`, `POST extensions` | logged in | More time per person, day and group. Approvers give anyone time and the person is notified; members take their own, today only, within their allowance, and approvers are notified |
+| `GET allowance?user=&day=`, `PUT users/{id}/allowance` | logged in / approver | A member's weekly more-time allowance and what they took that week |
 | `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
 | `POST device/pair` | anyone with a code | Trades a pairing code for a new device token, once; at most 10 wrong codes a minute in all |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
@@ -450,6 +459,8 @@ Save these rules on the dashboard; the PC takes them within a minute.
 | S1 | Change a limit on the dashboard | `status` shows the new version within a minute |
 | S2 | Give the PC to yourself on the Devices page, then use the Test group's app on it and on your Linux PC | Both count against your one budget. Give it back to him: it takes his rules within a minute |
 | S2b | On Today, give him "More time…" +15 for the Test group after it closed | The group reopens within a minute, `status` shows "+ 15 more today" |
+| S2c | Give him 30 minutes a week on his Rules page; log in as him and take 15 | It applies within a minute, you get a notification, Today shows 15 of 30 left |
+| S2d | Turn on limit warnings on your phone, then let his Test group run out | The notification has "More time…", which opens his Today with the choices ready |
 | S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |
 | S4 | Shut the PC down and start it again | Today shows "Pact stopped: Windows is shutting down" as info, not a problem |
 | S5 | Unplug the network for a few minutes of use, then plug it back | The usage and events arrive afterwards |

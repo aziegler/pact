@@ -130,6 +130,13 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
     add_column(db, "configs", "user_id", "INTEGER REFERENCES users (id)")?;
     add_column(db, "devices", "user_id", "INTEGER REFERENCES users (id)")?;
     add_column(db, "requests", "user_id", "INTEGER REFERENCES users (id)")?;
+    // More time a member may give themselves each week, in minutes.
+    add_column(
+        db,
+        "users",
+        "weekly_extra_minutes",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     for table in ["configs", "devices", "requests"] {
         db.execute(
             &format!(

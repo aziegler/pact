@@ -78,6 +78,16 @@ pub struct Message {
     pub url: String,
     /// A newer notification with the same tag replaces the older one.
     pub tag: String,
+    /// A button on the notification, where browsers show them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Action {
+    pub title: String,
+    /// The page it opens.
+    pub url: String,
 }
 
 /// One browser to send to.

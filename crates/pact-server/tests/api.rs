@@ -1116,7 +1116,12 @@ async fn device_problems_and_fresh_limits_notify_who_asked_for_them() {
     .await;
     {
         let sent = t.sent(2).await;
-        assert_eq!(phone.read(&sent[1])["body"], "Games: 1 minute left today.");
+        let message = phone.read(&sent[1]);
+        assert_eq!(message["body"], "Games: 1 minute left today.");
+        // The device enrolled by the parent is hers: the button opens her
+        // Today page with more time for that group.
+        assert_eq!(message["action"]["title"], "More time…");
+        assert_eq!(message["action"]["url"], "/?user=1&more=Games");
     }
 }
 
@@ -1332,11 +1337,13 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
         json!({"day": day, "group": "Games", "minutes": 30}),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "members ask, they don't give"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no allowance yet");
+    let (status, _, _) = give(
+        him.clone(),
+        json!({"user": 1, "day": day, "group": "Games", "minutes": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only for himself");
     let (status, _, _) = give(
         parent.clone(),
         json!({"user": 2, "day": day, "group": "Games", "minutes": 0}),
@@ -1378,4 +1385,83 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert_eq!(list[0]["by"], "parent");
     assert_eq!(list[0]["note"], "homework done");
+}
+
+#[tokio::test]
+async fn members_take_more_time_from_their_weekly_allowance() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let phone = Browser::new(1);
+    t.subscribe(&parent, &phone).await;
+    let today = chrono::Utc::now().date_naive();
+    let take = |minutes: u32, day: chrono::NaiveDate| {
+        let t = &t;
+        let him = him.clone();
+        async move {
+            t.call(
+                "POST",
+                "/api/extensions",
+                Some(&him),
+                Some(json!({"day": day, "group": "Games", "minutes": minutes, "note": "one more match"})),
+            )
+            .await
+        }
+    };
+
+    let (status, _, _) = t
+        .call(
+            "PUT",
+            "/api/users/2/allowance",
+            Some(&him),
+            Some(json!({"weekly_minutes": 600})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "he can't set his own");
+    let (status, _, _) = t
+        .call(
+            "PUT",
+            "/api/users/2/allowance",
+            Some(&parent),
+            Some(json!({"weekly_minutes": 45})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    assert_eq!(take(30, today).await.0, StatusCode::OK);
+    let (status, body, _) = take(30, today).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("15 minutes left"));
+    let (status, _, _) = take(15, today + chrono::Duration::days(5)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "today only");
+    assert_eq!(take(15, today).await.0, StatusCode::OK);
+
+    // Time the parent gives doesn't use his allowance.
+    t.call(
+        "POST",
+        "/api/extensions",
+        Some(&parent),
+        Some(json!({"user": 2, "day": today, "group": "Games", "minutes": 60})),
+    )
+    .await;
+    let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
+    assert_eq!(allowance["weekly_minutes"], 45);
+    assert_eq!(allowance["used_minutes"], 45);
+    assert_eq!(allowance["left_minutes"], 0);
+
+    // The parent is told each time he takes some.
+    let sent = t.sent(2).await;
+    let mut titles: Vec<String> = sent
+        .iter()
+        .map(|s| phone.read(s)["title"].as_str().unwrap().to_owned())
+        .collect();
+    titles.sort();
+    assert_eq!(
+        titles,
+        [
+            "him took 15 more minutes for Games",
+            "him took 30 more minutes for Games"
+        ]
+    );
+    assert_eq!(phone.read(&sent[0])["body"], "one more match");
 }

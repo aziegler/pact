@@ -6,7 +6,9 @@ use dioxus::prelude::*;
 use pact_core::Limits;
 
 use super::programs::ProgramList;
-use crate::api::{self, AppRow, ConfigView, Created, Device, Event, Extension, UsageRow};
+use crate::api::{
+    self, Allowance, AppRow, ConfigView, Created, Device, Event, Extension, UsageRow,
+};
 use crate::util::{ago, budget_today, duration, now, when};
 use crate::{Failure, use_me, use_viewing};
 
@@ -39,7 +41,10 @@ pub fn Overview() -> Element {
 fn TodayCard(config: Option<ConfigView>) -> Element {
     let viewing = use_viewing();
     let user = viewing.id();
-    let approver = use_me().is_approver();
+    let me = use_me();
+    let approver = me.is_approver();
+    let mine = user == me.id;
+    let focus = viewing.more.read().clone();
     let limits = config
         .as_ref()
         .map(|c| c.rules.limits.clone())
@@ -49,10 +54,16 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
         let range = format!("from={today}&to={today}&user={user}");
         let usage = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
         let extra = api::get::<Vec<Extension>>(&format!("/api/extensions?{range}")).await?;
-        Ok::<_, api::ApiError>((usage, extra))
+        // Members give themselves time from a weekly allowance.
+        let allowance = if approver || !mine {
+            None
+        } else {
+            Some(api::get::<Allowance>(&format!("/api/allowance?day={today}")).await?)
+        };
+        Ok::<_, api::ApiError>((usage, extra, allowance))
     });
 
-    let (rows, extensions) = match &*data.read() {
+    let (rows, extensions, allowance) = match &*data.read() {
         None => {
             return rsx! { section { class: "card", h2 { "Today" } p { class: "loading", "Loading…" } } };
         }
@@ -87,13 +98,20 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                     limit: limit.map(|l| l + extra.get(&name).copied().unwrap_or(0)),
                     extra: extra.get(&name).copied().unwrap_or(0),
                 }
-                if approver && limit.is_some() {
+                if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
                     MoreTime {
                         user,
                         day: today.to_string(),
+                        open: focus.as_deref() == Some(name.as_str()),
                         group: name,
+                        left: allowance.as_ref().map(|a| a.left_minutes),
                         on_given: move |_| data.restart(),
                     }
+                }
+            }
+            if let Some(a) = &allowance && a.weekly_minutes > 0 {
+                p { class: "muted small",
+                    "More time you can take this week: {a.left_minutes} of {a.weekly_minutes} min."
                 }
             }
             if !extensions.is_empty() {
@@ -110,10 +128,18 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
     }
 }
 
-/// Buttons giving more time today, with an optional note.
+/// Buttons giving more time today, with an optional note. `left` is what a
+/// member may still take this week; approvers have no limit.
 #[component]
-fn MoreTime(user: i64, day: String, group: String, on_given: EventHandler<()>) -> Element {
-    let mut open = use_signal(|| false);
+fn MoreTime(
+    user: i64,
+    day: String,
+    group: String,
+    open: bool,
+    left: Option<u32>,
+    on_given: EventHandler<()>,
+) -> Element {
+    let mut open = use_signal(|| open);
     let mut note = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
@@ -145,9 +171,20 @@ fn MoreTime(user: i64, day: String, group: String, on_given: EventHandler<()>) -
             }
         }
     };
+    let mut choices: Vec<u32> = [15u32, 30, 60]
+        .into_iter()
+        .filter(|m| left.is_none_or(|left| *m <= left))
+        .collect();
+    if let Some(left) = left
+        && left > 0
+        && !choices.contains(&left)
+        && left < 60
+    {
+        choices.push(left);
+    }
     rsx! {
         div { class: "more-time",
-            for minutes in [15u32, 30, 60] {
+            for minutes in choices {
                 button {
                     key: "{minutes}",
                     disabled: busy(),

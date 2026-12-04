@@ -5,7 +5,7 @@ use chrono::{NaiveTime, Weekday};
 use dioxus::prelude::*;
 use pact_core::{Counting, Group, Limits, NightWindow, Rules as RuleSet, Schedule};
 
-use crate::api::{self, ConfigVersion, Created, Device, Saved};
+use crate::api::{self, Allowance, ConfigVersion, Created, Device, Saved};
 use crate::util::when;
 use crate::{Failure, use_me, use_viewing};
 
@@ -71,6 +71,7 @@ pub fn Rules() -> Element {
                         user,
                         on_saved: move |_| config.restart(),
                     }
+                    AllowanceCard { user }
                     VersionList { user }
                 }
             }
@@ -479,6 +480,78 @@ fn MinutesField(value: Vec<u32>, on_change: EventHandler<Vec<u32>>) -> Element {
         }
         if invalid() {
             span { class: "error small", "Use whole numbers separated by commas." }
+        }
+    }
+}
+
+/// More time a member may give themselves each week. Approvers set it;
+/// approvers themselves need none.
+#[component]
+fn AllowanceCard(user: i64) -> Element {
+    let me = use_me();
+    let viewing = use_viewing();
+    let person = viewing.people.read().iter().find(|p| p.id == user).cloned();
+    let mut allowance = use_resource(move || async move {
+        api::get::<Allowance>(&format!("/api/allowance?user={user}")).await
+    });
+    let mut typed = use_signal(|| None::<String>);
+    let mut message = use_signal(|| None::<(bool, String)>);
+    let Some(person) = person.filter(|p| !p.is_approver()) else {
+        return rsx! {};
+    };
+    let current = match &*allowance.read() {
+        Some(Ok(a)) => a.clone(),
+        _ => return rsx! {},
+    };
+    let shown = typed().unwrap_or_else(|| current.weekly_minutes.to_string());
+    let save = move |event: FormEvent| async move {
+        event.prevent_default();
+        let Some(text) = typed() else { return };
+        let Ok(minutes) = text.trim().parse::<u32>() else {
+            message.set(Some((false, "Give a number of minutes.".into())));
+            return;
+        };
+        let body = serde_json::json!({ "weekly_minutes": minutes });
+        match api::put::<_, ()>(&format!("/api/users/{user}/allowance"), &body).await {
+            Ok(()) => {
+                typed.set(None);
+                message.set(Some((true, "Saved. It applies right away.".into())));
+                allowance.restart();
+            }
+            Err(e) => message.set(Some((false, e.to_string()))),
+        }
+    };
+    let name = if user == me.id {
+        "you".to_owned()
+    } else {
+        person.name.clone()
+    };
+    rsx! {
+        section { class: "card",
+            h2 { "More time" }
+            p { class: "muted",
+                "Extra minutes {name} can take on the Today page, for any group, for the same day. Approvers are notified each time. Weeks start on Monday."
+            }
+            if me.is_approver() {
+                form { class: "inline", onsubmit: save,
+                    label { class: "inline",
+                        input {
+                            r#type: "number",
+                            min: "0",
+                            value: "{shown}",
+                            oninput: move |e| typed.set(Some(e.value())),
+                        }
+                        "minutes a week"
+                    }
+                    button { r#type: "submit", class: "primary", disabled: typed().is_none(), "Save" }
+                }
+            } else {
+                p { "{current.weekly_minutes} minutes a week." }
+            }
+            p { class: "muted small", "Taken this week: {current.used_minutes} min." }
+            if let Some((ok, text)) = message() {
+                p { class: if ok { "success" } else { "error" }, "{text}" }
+            }
         }
     }
 }

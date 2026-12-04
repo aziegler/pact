@@ -17,14 +17,17 @@ self.addEventListener("push", (event) => {
       tag: message.tag || undefined,
       icon: "/icon-192.png",
       badge: "/badge-96.png",
-      data: { url: message.url || "/" },
+      data: { url: message.url || "/", action: message.action?.url },
+      actions: message.action ? [{ action: "more", title: message.action.title }] : [],
     }),
   );
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = new URL(event.notification.data?.url || "/", self.location.origin).href;
+  const data = event.notification.data || {};
+  const target = event.action === "more" && data.action ? data.action : data.url;
+  const url = new URL(target || "/", self.location.origin).href;
   event.waitUntil(
     (async () => {
       const open = await self.clients.matchAll({ type: "window", includeUncontrolled: true });

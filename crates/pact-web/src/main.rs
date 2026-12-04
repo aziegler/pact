@@ -37,6 +37,9 @@ enum Route {
     NotFound { segments: Vec<String> },
 }
 
+/// The query of the address the dashboard was opened at.
+pub type OpenedWith = Signal<String>;
+
 /// Who is logged in, shared with every page. `None` shows the login form.
 pub type Session = Signal<Option<Me>>;
 
@@ -45,6 +48,8 @@ pub type Session = Signal<Option<Me>>;
 pub struct Viewing {
     pub user: Signal<i64>,
     pub people: Signal<Vec<Me>>,
+    /// A group to offer more time for, from a notification's link.
+    pub more: Signal<Option<String>>,
 }
 
 impl Viewing {
@@ -78,7 +83,17 @@ pub fn use_me() -> Me {
 #[component]
 fn App() -> Element {
     let mut session: Session = use_context_provider(|| Signal::new(None));
-    let check = use_resource(|| async { api::get::<Me>("/api/me").await });
+    // The address's query, read before the router can rewrite it: links from
+    // notifications carry `?user=ID&more=GROUP`.
+    let mut link: OpenedWith = use_context_provider(|| Signal::new(String::new()));
+    let check = use_resource(move || async move {
+        let search = document::eval("return location.search")
+            .join::<String>()
+            .await
+            .unwrap_or_default();
+        link.set(search);
+        api::get::<Me>("/api/me").await
+    });
     use_effect(move || {
         if let Some(Ok(me)) = &*check.read() {
             session.set(Some(me.clone()));
@@ -120,6 +135,26 @@ fn Shell() -> Element {
     let viewing = use_context_provider(|| Viewing {
         user: Signal::new(my_id),
         people: Signal::new(Vec::new()),
+        more: Signal::new(None),
+    });
+    // Links from notifications: `?user=ID&more=GROUP`, used once.
+    let mut link: OpenedWith = use_context();
+    use_hook(move || {
+        let search = link.peek().clone();
+        link.set(String::new());
+        let mut user = viewing.user;
+        let mut more = viewing.more;
+        for (key, value) in util::query_pairs(&search) {
+            match key.as_str() {
+                "user" => {
+                    if let Ok(id) = value.parse() {
+                        user.set(id);
+                    }
+                }
+                "more" => more.set(Some(value)),
+                _ => {}
+            }
+        }
     });
     let people = use_resource(|| async { api::get::<Vec<Me>>("/api/users").await });
     use_effect(move || {

@@ -122,6 +122,14 @@ pub struct ConfigVersion {
     pub user_id: Option<i64>,
 }
 
+/// More time a member may give themselves this week.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Allowance {
+    pub weekly_minutes: u32,
+    pub used_minutes: u32,
+    pub left_minutes: u32,
+}
+
 /// More time given for one day.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Extension {
