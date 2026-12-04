@@ -1,0 +1,514 @@
+//! The agent's loop: takes new rules, counts time, warns, closes apps over
+//! budget, locks at night, and keeps the server informed.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use pact_core::signed_key::VerifyingKey;
+use pact_core::{Counting, Limits, Notice};
+
+use crate::files::{Paths, log_to};
+use crate::night::{Night, NightStep};
+use crate::platform::{Platform, Process};
+use crate::state::State;
+use crate::store::{ConfigStore, Offer};
+use crate::sync::{self, DayUsage, Job, Report, ReportEvent, Server, Settings, Worker};
+
+/// A longer gap between ticks means the device slept or the agent stalled,
+/// and that time isn't counted.
+const MAX_GAP: Duration = Duration::from_secs(10);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often to say a group's apps were closed, at most.
+const CLOSE_NOTICE_EVERY: Duration = Duration::from_secs(60);
+/// Not running for longer than this is reported when the agent starts again.
+const REPORTED_GAP: i64 = 3 * 60;
+/// How long stopping waits for the server to take the last report.
+const FINAL_REPORT_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub struct Options {
+    /// Off on Windows, where a helper in each session locks it.
+    pub enforce_night: bool,
+    pub sync_every: Duration,
+    /// Also print log lines, when running in a terminal.
+    pub echo: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            enforce_night: true,
+            sync_every: Duration::from_secs(60),
+            echo: false,
+        }
+    }
+}
+
+pub struct Agent<P: Platform> {
+    platform: P,
+    paths: Paths,
+    options: Options,
+    store: ConfigStore,
+    state: State,
+    night: Night,
+    server: Option<Server>,
+    worker: Option<Worker>,
+    sync_error: Option<String>,
+    last_sync: Option<Instant>,
+    /// Time not yet counted because it's less than a whole second.
+    carry: Duration,
+    last_tick: Instant,
+    last_save: Instant,
+    close_notices: HashMap<String, Instant>,
+}
+
+impl<P: Platform> Agent<P> {
+    /// Loads the saved rules and usage. `paths.dir` must exist.
+    pub fn start(platform: P, paths: Paths, key: VerifyingKey, options: Options) -> Self {
+        let (store, loaded) = ConfigStore::load(key, paths.active_config());
+        let now = Local::now();
+        let limits = store.config().map(|c| c.limits.clone()).unwrap_or_default();
+        let today = limits.day_of(now.naive_local());
+        let (state, unreadable) = State::load(&paths.state(), today);
+
+        let mut agent = Agent {
+            platform,
+            paths,
+            options,
+            store,
+            state,
+            night: Night::default(),
+            server: None,
+            worker: None,
+            sync_error: None,
+            last_sync: None,
+            carry: Duration::ZERO,
+            last_tick: Instant::now(),
+            last_save: Instant::now(),
+            close_notices: HashMap::new(),
+        };
+        let unix = now.timestamp();
+        agent.log(&loaded);
+        if let Some(problem) = unreadable {
+            agent.event(unix, &problem);
+        }
+        if let Some(alive) = agent.state.alive_at
+            && unix - alive > REPORTED_GAP
+        {
+            let message = format!(
+                "Pact wasn't running from {} to {}",
+                local_text(alive),
+                local_text(unix)
+            );
+            agent.event(unix, &message);
+        }
+        agent.event(
+            unix,
+            &format!("Pact started, rules version {}", agent.store.version()),
+        );
+        agent.state.roll_to(today);
+        agent.connect();
+        agent.save(unix);
+        agent
+    }
+
+    /// Reads `agent.json` and starts syncing if it names a server.
+    fn connect(&mut self) {
+        let settings = match fs::read_to_string(self.paths.settings()) {
+            Err(_) => {
+                self.log("no server set up: working offline");
+                return;
+            }
+            Ok(text) => match serde_json::from_str::<Settings>(&text) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    let unix = Utc::now().timestamp();
+                    self.event(unix, &format!("server settings unreadable: {error}"));
+                    return;
+                }
+            },
+        };
+        match Server::new(&settings, sync::DEFAULT_TIMEOUT) {
+            Ok(server) => {
+                self.log(&format!("reporting to {}", settings.server));
+                self.worker = Some(Worker::spawn(server.clone()));
+                self.server = Some(server);
+            }
+            Err(error) => {
+                let unix = Utc::now().timestamp();
+                self.event(unix, &format!("server settings refused: {error}"));
+            }
+        }
+    }
+
+    pub fn platform(&mut self) -> &mut P {
+        &mut self.platform
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn rules_version(&self) -> u64 {
+        self.store.version()
+    }
+
+    /// One round, using the clock. Call it every second or two.
+    pub fn tick(&mut self) {
+        let elapsed = self.last_tick.elapsed();
+        self.last_tick = Instant::now();
+        let now = Local::now();
+        self.step(now.naive_local(), now.timestamp(), elapsed, Instant::now());
+    }
+
+    /// One round at a given time, `elapsed` after the previous one.
+    pub fn step(&mut self, now: NaiveDateTime, unix: i64, elapsed: Duration, at: Instant) {
+        self.take_incoming(unix);
+        if let Some(message) = self.store.guard() {
+            self.event(unix, &message);
+        }
+        self.collect_sync(unix);
+
+        let limits = self.limits();
+        if self.state.roll_to(limits.day_of(now)) {
+            self.save(unix);
+        }
+        // Only the night windows meant for this device.
+        let schedule = self
+            .store
+            .config()
+            .map(|c| c.night.for_device(self.state.device_name.as_deref()));
+        let night = schedule.as_ref().is_some_and(|s| s.is_night(now));
+        self.count(&limits, elapsed, night, unix, at);
+
+        if self.options.enforce_night
+            && let Some(schedule) = schedule
+        {
+            match self.night.tick(&schedule, now, at, &mut self.platform) {
+                NightStep::Started => self.event(unix, "night mode: screen locked"),
+                NightStep::Warned(text) => self.log(&text),
+                NightStep::Nothing => {}
+            }
+        }
+
+        if at.saturating_duration_since(self.last_save) >= SAVE_EVERY {
+            self.save(unix);
+        }
+        if self
+            .last_sync
+            .is_none_or(|last| at.saturating_duration_since(last) >= self.options.sync_every)
+        {
+            self.start_sync(unix, at);
+        }
+    }
+
+    /// Saves, tells the server why, and waits a little for it to answer.
+    pub fn stop(&mut self, reason: &str) {
+        let unix = Utc::now().timestamp();
+        self.event(unix, &format!("Pact stopped: {reason}"));
+        self.save(unix);
+        if let Some(worker) = &mut self.worker
+            && let Some(done) = worker.wait(FINAL_REPORT_TIMEOUT)
+        {
+            self.apply_done(done, unix);
+        }
+        if let Some(server) = &self.server {
+            let job = self.job(unix);
+            let mut quick = server.clone();
+            quick.shorten(FINAL_REPORT_TIMEOUT);
+            let done = quick.run(job);
+            self.apply_done(done, unix);
+        }
+        self.save(unix);
+    }
+
+    /// Offers a signed config directly, as `apply` does.
+    pub fn offer(&mut self, text: &str, unix: i64, source: &str) {
+        match self.store.offer(text) {
+            Ok(Offer::Applied(version)) => {
+                self.event(
+                    unix,
+                    &format!("rules version {version} applied, from {source}"),
+                );
+            }
+            Ok(Offer::NotNewer { offered, current }) => self.log(&format!(
+                "ignored rules version {offered} from {source}: not newer than {current}"
+            )),
+            Err(error) => self.event(unix, &format!("rejected rules from {source}: {error}")),
+        }
+    }
+
+    fn take_incoming(&mut self, unix: i64) {
+        let path = self.paths.incoming_config();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return;
+        };
+        let _ = fs::remove_file(&path);
+        self.offer(&text, unix, "a file");
+    }
+
+    fn limits(&self) -> Limits {
+        self.store
+            .config()
+            .map(|c| c.limits.clone())
+            .unwrap_or_default()
+    }
+
+    fn count(&mut self, limits: &Limits, elapsed: Duration, night: bool, unix: i64, at: Instant) {
+        if elapsed <= MAX_GAP {
+            self.carry += elapsed;
+        }
+        let whole = self.carry.as_secs();
+        self.carry -= Duration::from_secs(whole);
+        // Paused at night: the screen is locked, and an app left open
+        // shouldn't use up the next day's budget.
+        let whole = if night { 0 } else { whole };
+
+        let idle_limit = u64::from(limits.idle_minutes) * 60;
+        let on_screen: Vec<String> = self
+            .platform
+            .samples()
+            .into_iter()
+            .filter(|sample| sample.idle_seconds < idle_limit)
+            .map(|sample| sample.foreground_exe)
+            .filter(|exe| !exe.is_empty())
+            .collect();
+        let processes = if limits.groups.is_empty() {
+            Vec::new()
+        } else {
+            self.platform.processes()
+        };
+        let active: BTreeSet<String> = limits
+            .groups
+            .iter()
+            .filter(|group| match group.counting {
+                Counting::Foreground => on_screen.iter().any(|exe| group.matches(exe)),
+                Counting::Running => processes.iter().any(|p| group.matches(&p.exe)),
+            })
+            .map(|group| group.name.clone())
+            .collect();
+        for group in &active {
+            self.state.ledger.add(group, whole);
+        }
+        // Per program: whatever is in use, and programs of groups counted
+        // whenever open. Nothing else that merely runs in the background.
+        let mut programs: BTreeSet<&str> = on_screen.iter().map(String::as_str).collect();
+        for group in limits
+            .groups
+            .iter()
+            .filter(|g| g.counting == Counting::Running)
+        {
+            for process in processes.iter().filter(|p| group.matches(&p.exe)) {
+                programs.insert(&process.exe);
+            }
+        }
+        for program in programs {
+            self.state.ledger.add_app(program, whole);
+        }
+
+        let review = self.state.ledger.review(limits, &active);
+        for notice in &review.notices {
+            let text = notice_text(notice);
+            self.tell(unix, &text);
+        }
+        for name in &review.closed {
+            let Some(group) = limits.groups.iter().find(|g| &g.name == name) else {
+                continue;
+            };
+            let targets: Vec<&Process> =
+                processes.iter().filter(|p| group.matches(&p.exe)).collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let failed: Vec<String> = targets
+                .into_iter()
+                .filter(|process| !self.platform.terminate(process))
+                .map(|process| process.exe.clone())
+                .collect();
+            let quiet = self
+                .close_notices
+                .get(name)
+                .is_some_and(|last| at.saturating_duration_since(*last) < CLOSE_NOTICE_EVERY);
+            if !quiet {
+                self.close_notices.insert(name.clone(), at);
+                self.tell(
+                    unix,
+                    &format!("{name}: today's limit is used up, so its apps were closed."),
+                );
+                if !failed.is_empty() {
+                    self.event(unix, &format!("could not close: {}", failed.join(", ")));
+                }
+            }
+        }
+    }
+
+    fn job(&self, unix: i64) -> Job {
+        let mut usage: Vec<DayUsage> = self
+            .state
+            .unsent_days
+            .iter()
+            .map(|ledger| DayUsage {
+                day: ledger.day,
+                seconds: ledger.seconds.clone(),
+                apps: ledger.apps.clone(),
+            })
+            .collect();
+        usage.push(DayUsage {
+            day: self.state.ledger.day,
+            seconds: self.state.ledger.seconds.clone(),
+            apps: self.state.ledger.apps.clone(),
+        });
+        let mut events: Vec<ReportEvent> = self
+            .state
+            .events
+            .iter()
+            .map(|e| ReportEvent {
+                at: e.at,
+                message: e.message.clone(),
+            })
+            .collect();
+        let dropped = self.state.dropped;
+        if dropped > 0 {
+            events.push(ReportEvent {
+                at: unix,
+                message: format!(
+                    "{dropped} older events were lost while the server was out of reach"
+                ),
+            });
+        }
+        Job {
+            have: self.store.version(),
+            report: Report {
+                device_time: unix,
+                usage,
+                events,
+            },
+            days: self.state.unsent_days.iter().map(|l| l.day).collect(),
+            last_event: self.state.events.last().map(|e| e.seq),
+            dropped,
+        }
+    }
+
+    fn start_sync(&mut self, unix: i64, at: Instant) {
+        let job = self.job(unix);
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        if worker.busy() {
+            return;
+        }
+        self.last_sync = Some(at);
+        worker.send(job);
+    }
+
+    fn collect_sync(&mut self, unix: i64) {
+        let Some(done) = self.worker.as_mut().and_then(Worker::poll) else {
+            return;
+        };
+        self.apply_done(done, unix);
+    }
+
+    fn apply_done(&mut self, done: sync::Done, unix: i64) {
+        let mut problem = None;
+        match done.config {
+            Ok(Some(text)) => self.offer(&text, unix, "the server"),
+            Ok(None) => {}
+            Err(error) => problem = Some(error),
+        }
+        match done.report {
+            Ok(answer) => {
+                self.state
+                    .confirmed(&done.days, done.last_event, done.dropped);
+                self.state.synced_at = Some(unix);
+                self.take_answer(answer);
+            }
+            Err(error) => problem = problem.or(Some(error)),
+        }
+        // Logged when it changes, not every minute.
+        if problem != self.sync_error {
+            match &problem {
+                Some(error) => self.log(&format!("sync failing: {error}")),
+                None => self.log("sync working"),
+            }
+            self.sync_error = problem;
+        }
+    }
+
+    fn take_answer(&mut self, answer: sync::Answer) {
+        if let Some(name) = answer.device
+            && self.state.device_name.as_ref() != Some(&name)
+        {
+            self.log(&format!("this device is {name:?} on the server"));
+            self.state.device_name = Some(name);
+        }
+        // Only for the day being counted: an answer about yesterday arriving
+        // just after the day changed mustn't count against today.
+        if let Some(others) = answer.others
+            && others.day == self.state.ledger.day
+        {
+            self.state.ledger.others = others.seconds;
+        }
+    }
+
+    fn save(&mut self, unix: i64) {
+        self.state.alive_at = Some(unix);
+        if let Err(error) = self.state.save(&self.paths.state()) {
+            self.log(&format!("could not save usage: {error}"));
+        }
+        self.last_save = Instant::now();
+    }
+
+    fn log(&self, message: &str) {
+        if self.options.echo {
+            eprintln!("{message}");
+        }
+        log_to(&self.paths.log(), message);
+    }
+
+    /// Logs and queues for the server.
+    fn event(&mut self, unix: i64, message: &str) {
+        self.log(message);
+        self.state.push_event(unix, message);
+    }
+
+    /// Also shows it to whoever uses the device.
+    fn tell(&mut self, unix: i64, message: &str) {
+        self.event(unix, message);
+        self.platform.notify(message);
+    }
+}
+
+fn notice_text(notice: &Notice) -> String {
+    let plural = |n: u32| if n == 1 { "minute" } else { "minutes" };
+    match notice {
+        Notice::Warning {
+            group,
+            minutes_left,
+        } => format!(
+            "{group}: {minutes_left} {} left today.",
+            plural(*minutes_left)
+        ),
+        Notice::LimitReached {
+            group,
+            grace_minutes: 0,
+        } => format!("{group}: today's limit is reached. The apps will close now."),
+        Notice::LimitReached {
+            group,
+            grace_minutes,
+        } => format!(
+            "{group}: today's limit is reached. You have {grace_minutes} more {}, then the apps will close.",
+            plural(*grace_minutes)
+        ),
+    }
+}
+
+fn local_text(unix: i64) -> String {
+    DateTime::from_timestamp(unix, 0)
+        .map(|t| {
+            t.with_timezone(&Local)
+                .format("%a %-d %b %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| unix.to_string())
+}

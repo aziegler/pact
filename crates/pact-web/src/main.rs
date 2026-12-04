@@ -1,0 +1,171 @@
+//! The Pact dashboard, running in the browser and talking to pact-server.
+
+mod api;
+mod pages;
+mod util;
+
+use dioxus::prelude::*;
+
+use crate::api::{ApiError, Me};
+use crate::pages::{Account, Devices, History, Overview, Requests, Rules};
+
+const STYLE: Asset = asset!("/assets/main.css");
+
+fn main() {
+    dioxus::launch(App);
+}
+
+#[derive(Routable, Clone, PartialEq)]
+#[rustfmt::skip]
+enum Route {
+    #[layout(Shell)]
+        #[route("/")]
+        Overview {},
+        #[route("/history")]
+        History {},
+        #[route("/rules")]
+        Rules {},
+        #[route("/requests")]
+        Requests {},
+        #[route("/devices")]
+        Devices {},
+        #[route("/account")]
+        Account {},
+    #[end_layout]
+    #[route("/:..segments")]
+    NotFound { segments: Vec<String> },
+}
+
+/// Who is logged in, shared with every page. `None` shows the login form.
+pub type Session = Signal<Option<Me>>;
+
+pub fn use_me() -> Me {
+    let session: Session = use_context();
+    session
+        .read()
+        .clone()
+        .expect("pages only render when logged in")
+}
+
+#[component]
+fn App() -> Element {
+    let mut session: Session = use_context_provider(|| Signal::new(None));
+    let check = use_resource(|| async { api::get::<Me>("/api/me").await });
+    use_effect(move || {
+        if let Some(Ok(me)) = &*check.read() {
+            session.set(Some(me.clone()));
+        }
+    });
+
+    let body = if session.read().is_some() {
+        rsx! { Router::<Route> {} }
+    } else if check.read().is_none() {
+        rsx! { p { class: "loading", "Loading…" } }
+    } else {
+        rsx! { Login {} }
+    };
+    rsx! {
+        document::Stylesheet { href: STYLE }
+        document::Title { "Pact" }
+        {body}
+    }
+}
+
+#[component]
+fn Shell() -> Element {
+    let mut session: Session = use_context();
+    let me = use_me();
+    let logout = move |_| async move {
+        let _: Result<(), ApiError> = api::post("/api/logout", &()).await;
+        session.set(None);
+    };
+    let role = if me.is_approver() {
+        "approver"
+    } else {
+        "member"
+    };
+    rsx! {
+        header { class: "top",
+            div { class: "brand", "Pact" }
+            nav {
+                Link { to: Route::Overview {}, active_class: "active", "Today" }
+                Link { to: Route::History {}, active_class: "active", "History" }
+                Link { to: Route::Rules {}, active_class: "active", "Rules" }
+                Link { to: Route::Requests {}, active_class: "active", "Requests" }
+                Link { to: Route::Devices {}, active_class: "active", "Devices" }
+                Link { to: Route::Account {}, active_class: "active", "Account" }
+            }
+            div { class: "who",
+                span { "{me.name}" }
+                span { class: "chip", "{role}" }
+                button { class: "link", onclick: logout, "Log out" }
+            }
+        }
+        main { Outlet::<Route> {} }
+    }
+}
+
+#[component]
+fn Login() -> Element {
+    let mut session: Session = use_context();
+    let mut name = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut error = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+
+    let submit = move |event: FormEvent| async move {
+        event.prevent_default();
+        busy.set(true);
+        let body = serde_json::json!({ "name": name(), "password": password() });
+        match api::post::<_, Me>("/api/login", &body).await {
+            Ok(me) => session.set(Some(me)),
+            Err(ApiError::Unauthenticated) => error.set(Some("Wrong name or password.".into())),
+            Err(other) => error.set(Some(other.to_string())),
+        }
+        busy.set(false);
+    };
+
+    rsx! {
+        div { class: "login",
+            h1 { "Pact" }
+            form { class: "card", onsubmit: submit,
+                label { "Name"
+                    input { autocomplete: "username", value: "{name}",
+                        oninput: move |e| name.set(e.value()) }
+                }
+                label { "Password"
+                    input { r#type: "password", autocomplete: "current-password",
+                        value: "{password}", oninput: move |e| password.set(e.value()) }
+                }
+                if let Some(message) = error() {
+                    p { class: "error", "{message}" }
+                }
+                button { r#type: "submit", class: "primary", disabled: busy(), "Log in" }
+            }
+        }
+    }
+}
+
+/// Shows a failed request. If the session ended, offers to log in again.
+#[component]
+pub fn Failure(error: ApiError) -> Element {
+    let mut session: Session = use_context();
+    rsx! {
+        div { class: "card error",
+            p { "{error}" }
+            if error == ApiError::Unauthenticated {
+                button { onclick: move |_| session.set(None), "Log in again" }
+            }
+        }
+    }
+}
+
+#[component]
+fn NotFound(segments: Vec<String>) -> Element {
+    rsx! {
+        div { class: "login",
+            p { "This page doesn't exist." }
+            Link { to: Route::Overview {}, "Go to today" }
+        }
+    }
+}

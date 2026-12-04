@@ -1,0 +1,7 @@
+/target
+/dist
+# Signing keys and anything signed with them stay off version control.
+/keys
+*.key
+*.signed.json
+*.token

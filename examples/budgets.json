@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "night": {
+    "windows": [
+      {
+        "days": ["Sun", "Mon", "Tue", "Wed", "Thu"],
+        "start": "22:30",
+        "end": "06:30"
+      },
+      {
+        "days": ["Fri", "Sat"],
+        "start": "23:30",
+        "end": "07:30"
+      }
+    ],
+    "warn_minutes": [15, 5, 1],
+    "relock_seconds": 60
+  },
+  "limits": {
+    "day_starts": "04:00",
+    "idle_minutes": 5,
+    "groups": [
+      {
+        "name": "Games",
+        "apps": ["League of Legends.exe", "LeagueClient.exe", "LeagueClientUx.exe", "MTGO.exe"],
+        "daily_minutes": 120,
+        "counting": "foreground",
+        "warn_minutes": [15, 5],
+        "grace_minutes": 30
+      },
+      {
+        "name": "Test",
+        "apps": ["notepad.exe"],
+        "daily_minutes": 3,
+        "counting": "foreground",
+        "warn_minutes": [2, 1],
+        "grace_minutes": 1
+      }
+    ]
+  }
+}

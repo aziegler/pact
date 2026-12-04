@@ -1,0 +1,306 @@
+//! The agent against a real pact-server on a local port.
+
+mod common;
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use common::{Fake, temp_dir};
+use pact_agent::{Agent, Options, Paths};
+use pact_core::{generate_key, signed_key::VerifyingKey};
+use pact_server::auth::Role;
+use pact_server::{AppState, db, router};
+use serde_json::{Value, json};
+
+const PASSWORD: &str = "correct horse battery";
+
+struct Server {
+    _runtime: tokio::runtime::Runtime,
+    base: String,
+    public: VerifyingKey,
+    http: ureq::Agent,
+    cookie: String,
+}
+
+impl Server {
+    fn start() -> Server {
+        let key = generate_key().unwrap();
+        let public = key.verifying_key();
+        let state = AppState::new(db::open_in_memory().unwrap(), key);
+        db::add_user(&state.db(), "parent", PASSWORD, Role::Approver).unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        runtime.spawn(async move { axum::serve(listener, router(state)).await });
+
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = http
+            .post(format!("{base}/api/login"))
+            .send_json(json!({"name": "parent", "password": PASSWORD}))
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        Server {
+            _runtime: runtime,
+            base,
+            public,
+            http,
+            cookie,
+        }
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let url = format!("{}{path}", self.base);
+        let mut response = match (method, body) {
+            ("GET", _) => self.http.get(&url).header("cookie", &self.cookie).call(),
+            ("PUT", Some(body)) => self
+                .http
+                .put(&url)
+                .header("cookie", &self.cookie)
+                .send_json(body),
+            ("POST", Some(body)) => self
+                .http
+                .post(&url)
+                .header("cookie", &self.cookie)
+                .send_json(body),
+            ("POST", None) => self
+                .http
+                .post(&url)
+                .header("cookie", &self.cookie)
+                .send_empty(),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        assert!(
+            response.status().is_success(),
+            "{method} {path}: {}",
+            response.status()
+        );
+        response.body_mut().read_json().unwrap_or(Value::Null)
+    }
+}
+
+fn rules(daily_minutes: u32) -> Value {
+    json!({
+        "night": {"windows": [], "warn_minutes": [15], "relock_seconds": 60},
+        "limits": {"groups": [{"name": "Games", "apps": ["game"], "daily_minutes": daily_minutes}]}
+    })
+}
+
+/// Steps the agent with the real clock until `done` holds, or fails.
+fn until(agent: &mut Agent<Fake>, what: &str, mut done: impl FnMut(&mut Agent<Fake>) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done(agent) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+        agent.tick();
+    }
+}
+
+#[test]
+fn fetches_rules_and_reports_usage_and_events() {
+    let server = Server::start();
+    server.call("PUT", "/api/config", Some(rules(60)));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "Test PC"})));
+
+    let paths = Paths::new(temp_dir("sync"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths.clone(), server.public, options);
+
+    until(&mut agent, "rules version 1", |a| a.rules_version() == 1);
+    agent.platform().showing("game");
+    until(&mut agent, "two seconds of play", |a| {
+        a.state().ledger.used("Games") >= 2
+    });
+
+    // A newer version reaches the device without anyone touching it.
+    server.call("PUT", "/api/config", Some(rules(30)));
+    until(&mut agent, "rules version 2", |a| a.rules_version() == 2);
+    until(&mut agent, "every event sent", |a| {
+        a.state().events.is_empty()
+    });
+
+    let events = server.call("GET", "/api/events?limit=50", None);
+    let messages: Vec<&str> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        messages.contains(&"Pact started, rules version 0"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.contains(&"rules version 1 applied, from the server"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.contains(&"rules version 2 applied, from the server"),
+        "{messages:?}"
+    );
+
+    let today = agent.state().ledger.day;
+    let usage = server.call("GET", &format!("/api/usage?from={today}&to={today}"), None);
+    let games = usage
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["group"] == "Games")
+        .expect("usage for Games");
+    assert_eq!(games["device"], "Test PC");
+    assert!(games["seconds"].as_u64().unwrap() >= 2);
+    let apps = server.call("GET", &format!("/api/apps?from={today}&to={today}"), None);
+    assert_eq!(apps[0]["app"], "game", "{apps}");
+    assert!(apps[0]["seconds"].as_u64().unwrap() >= 2);
+
+    let devices = server.call("GET", "/api/devices", None);
+    assert_eq!(devices[0]["config_version"], 2);
+
+    // Stopping is reported straight away.
+    agent.stop("test over");
+    let events = server.call("GET", "/api/events?limit=1", None);
+    assert_eq!(events[0]["message"], "Pact stopped: test over");
+}
+
+#[test]
+fn a_revoked_device_keeps_its_events_for_later() {
+    let server = Server::start();
+    server.call("PUT", "/api/config", Some(rules(60)));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "Old PC"})));
+    let id = device["id"].as_i64().unwrap();
+    server.call("POST", &format!("/api/devices/{id}/revoke"), None);
+
+    let paths = Paths::new(temp_dir("revoked"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths.clone(), server.public, options);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        agent.tick();
+    }
+    assert_eq!(agent.rules_version(), 0);
+    assert!(!agent.state().events.is_empty());
+    let log = fs::read_to_string(paths.log()).unwrap();
+    assert!(log.contains("was the device revoked?"), "{log}");
+}
+
+#[test]
+fn budgets_are_shared_and_night_windows_can_be_per_device() {
+    let server = Server::start();
+    // Night for the laptop only, from a minute ago for an hour.
+    let now = chrono::Local::now();
+    let start = (now - chrono::TimeDelta::minutes(1))
+        .format("%H:%M")
+        .to_string();
+    let end = (now + chrono::TimeDelta::minutes(60))
+        .format("%H:%M")
+        .to_string();
+    let mut rules = rules(2);
+    rules["night"] = json!({
+        "windows": [{
+            "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "start": start, "end": end, "devices": ["Laptop"]
+        }],
+        "warn_minutes": [15], "relock_seconds": 10
+    });
+    server.call("PUT", "/api/config", Some(rules));
+
+    let mut agents = Vec::new();
+    for name in ["PC", "Laptop"] {
+        let device = server.call("POST", "/api/devices", Some(json!({"name": name})));
+        let paths = Paths::new(temp_dir(name));
+        fs::write(
+            paths.settings(),
+            json!({"server": server.base, "token": device["token"]}).to_string(),
+        )
+        .unwrap();
+        let options = Options {
+            sync_every: Duration::from_millis(200),
+            ..Options::default()
+        };
+        agents.push(Agent::start(Fake::default(), paths, server.public, options));
+    }
+    let [pc, laptop] = &mut agents[..] else {
+        unreachable!()
+    };
+
+    // Someone played 110 of the 120 seconds on a phone.
+    let phone = server.call("POST", "/api/devices", Some(json!({"name": "Phone"})));
+    let day = pact_core::Limits::default().day_of(now.naive_local());
+    let mut response = server
+        .http
+        .post(format!("{}/api/device/report", server.base))
+        .header(
+            "authorization",
+            format!("Bearer {}", phone["token"].as_str().unwrap()),
+        )
+        .send_json(json!({
+            "device_time": now.timestamp(),
+            "usage": [{"day": day, "seconds": {"Games": 110}}]
+        }))
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        200,
+        "{}",
+        response.body_mut().read_to_string().unwrap()
+    );
+
+    until(pc, "the PC's name", |a| {
+        a.state().device_name.as_deref() == Some("PC")
+    });
+    until(laptop, "the laptop's name", |a| {
+        a.state().device_name.as_deref() == Some("Laptop")
+    });
+
+    // The laptop is in its night window; the PC isn't.
+    let pc_locks = pc.platform().locks;
+    laptop.platform().showing("game");
+    pc.platform().showing("game");
+    let started = Instant::now();
+    until(pc, "the PC to close the game", |a| {
+        laptop.tick();
+        !a.platform().terminated.is_empty()
+    });
+    // About 10 seconds of the PC's own time were left.
+    assert!(started.elapsed() < Duration::from_secs(14));
+    assert!(
+        pc.state().ledger.own("Games") <= 14,
+        "{}",
+        pc.state().ledger.own("Games")
+    );
+    assert_eq!(pc.platform().locks, pc_locks, "no night window for the PC");
+    assert!(
+        laptop.platform().locks >= 1,
+        "the laptop is in its night window"
+    );
+    assert_eq!(laptop.state().ledger.own("Games"), 0, "nights don't count");
+}

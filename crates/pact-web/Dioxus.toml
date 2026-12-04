@@ -1,0 +1,9 @@
+[application]
+name = "pact-web"
+
+[web.app]
+title = "Pact"
+
+# During `dx serve`, API calls go to a locally running pact-server.
+[[web.proxy]]
+backend = "http://127.0.0.1:8080/api/"

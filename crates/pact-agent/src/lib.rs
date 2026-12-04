@@ -1,0 +1,19 @@
+//! The device agent, shared by every platform: it takes signed rules (from the
+//! server or a file), counts time per group, warns, closes apps over budget,
+//! locks at night, and reports usage and events. Each platform only supplies
+//! a [`Platform`]: what's on screen, what's running, and how to close, notify
+//! and lock.
+
+mod agent;
+pub mod files;
+pub mod night;
+pub mod platform;
+pub mod state;
+pub mod store;
+pub mod sync;
+
+pub use agent::{Agent, Options};
+pub use files::{Paths, log_to, write_atomic};
+pub use platform::{Platform, Process, Sample};
+pub use state::State;
+pub use sync::Settings;

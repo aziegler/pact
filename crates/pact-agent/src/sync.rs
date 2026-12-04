@@ -1,0 +1,314 @@
+//! Talking to the server: fetching newer signed rules and reporting usage and
+//! events. Runs on its own thread, so a slow network never delays enforcement.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Which server to use, and this device's token. Kept in `agent.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    pub server: String,
+    pub token: String,
+}
+
+/// The body of `POST /api/device/report`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub device_time: i64,
+    pub usage: Vec<DayUsage>,
+    pub events: Vec<ReportEvent>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DayUsage {
+    pub day: NaiveDate,
+    pub seconds: BTreeMap<String, u64>,
+    pub apps: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReportEvent {
+    pub at: i64,
+    pub message: String,
+}
+
+/// The server's answer to a report.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Answer {
+    /// This device's name, for night windows that name devices.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// What the other devices used, for shared budgets.
+    #[serde(default)]
+    pub others: Option<Others>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Others {
+    pub day: NaiveDate,
+    pub seconds: BTreeMap<String, u64>,
+}
+
+/// One round with the server.
+pub struct Job {
+    pub have: u64,
+    pub report: Report,
+    /// What to forget once the server confirms: finished days by date, and
+    /// events up to this sequence number.
+    pub days: Vec<NaiveDate>,
+    pub last_event: Option<u64>,
+    pub dropped: usize,
+}
+
+pub struct Done {
+    /// A newer signed config, as text, if the server had one.
+    pub config: Result<Option<String>, String>,
+    pub report: Result<Answer, String>,
+    pub days: Vec<NaiveDate>,
+    pub last_event: Option<u64>,
+    pub dropped: usize,
+}
+
+#[derive(Clone)]
+pub struct Server {
+    http: ureq::Agent,
+    base: String,
+    token: String,
+}
+
+impl Server {
+    /// Refuses plain HTTP except to this machine, so the token isn't sent in
+    /// the clear.
+    pub fn new(settings: &Settings, timeout: Duration) -> Result<Self, String> {
+        let base = settings.server.trim().trim_end_matches('/').to_owned();
+        let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|prefix| {
+                base.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+            });
+        if !base.starts_with("https://") && !local {
+            return Err(format!(
+                "the server address must start with https:// (got {base})"
+            ));
+        }
+        if settings.token.trim().is_empty() {
+            return Err("the device token is empty".into());
+        }
+        Ok(Server {
+            http: http_agent(timeout),
+            base,
+            token: settings.token.trim().to_owned(),
+        })
+    }
+
+    /// For the last report when stopping, which mustn't hold things up.
+    pub fn shorten(&mut self, timeout: Duration) {
+        self.http = http_agent(timeout);
+    }
+
+    fn authorization(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    /// A newer signed config than `have`, if there is one.
+    pub fn fetch_config(&self, have: u64) -> Result<Option<String>, String> {
+        let url = format!("{}/api/device/config?have={have}", self.base);
+        let mut response = self
+            .http
+            .get(&url)
+            .header("Authorization", self.authorization())
+            .call()
+            .map_err(|e| format!("could not reach the server: {e}"))?;
+        match response.status().as_u16() {
+            200 => response
+                .body_mut()
+                .read_to_string()
+                .map(Some)
+                .map_err(|e| format!("could not read the rules: {e}")),
+            204 => Ok(None),
+            status => Err(refusal(status, &mut response)),
+        }
+    }
+
+    pub fn report(&self, report: &Report) -> Result<Answer, String> {
+        let url = format!("{}/api/device/report", self.base);
+        let mut response = self
+            .http
+            .post(&url)
+            .header("Authorization", self.authorization())
+            .send_json(report)
+            .map_err(|e| format!("could not reach the server: {e}"))?;
+        match response.status().as_u16() {
+            // An older server answers with less; that's fine.
+            200..=299 => Ok(response.body_mut().read_json().unwrap_or_default()),
+            status => Err(refusal(status, &mut response)),
+        }
+    }
+
+    /// An empty report, to check the token and learn this device's name.
+    pub fn hello(&self, device_time: i64) -> Result<Answer, String> {
+        self.report(&Report {
+            device_time,
+            usage: Vec::new(),
+            events: Vec::new(),
+        })
+    }
+
+    pub fn run(&self, job: Job) -> Done {
+        Done {
+            config: self.fetch_config(job.have),
+            report: self.report(&job.report),
+            days: job.days,
+            last_event: job.last_event,
+            dropped: job.dropped,
+        }
+    }
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .user_agent("pact-agent")
+        .build()
+        .into()
+}
+
+fn refusal(status: u16, response: &mut ureq::http::Response<ureq::Body>) -> String {
+    #[derive(Deserialize)]
+    struct Error {
+        error: String,
+    }
+    if status == 401 {
+        return "the server refused this device's token: was the device revoked?".into();
+    }
+    let detail = response
+        .body_mut()
+        .read_json::<Error>()
+        .map(|e| e.error)
+        .unwrap_or_default();
+    format!("the server answered {status} {detail}")
+        .trim_end()
+        .to_owned()
+}
+
+/// The sync thread, seen from the agent.
+pub struct Worker {
+    jobs: SyncSender<Job>,
+    done: Receiver<Done>,
+    busy: bool,
+}
+
+impl Worker {
+    pub fn spawn(server: Server) -> Self {
+        let (jobs, job_receiver) = mpsc::sync_channel::<Job>(1);
+        let (done_sender, done) = mpsc::channel();
+        thread::spawn(move || {
+            for job in job_receiver {
+                if done_sender.send(server.run(job)).is_err() {
+                    break;
+                }
+            }
+        });
+        Worker {
+            jobs,
+            done,
+            busy: false,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn send(&mut self, job: Job) {
+        match self.jobs.try_send(job) {
+            Ok(()) => self.busy = true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<Done> {
+        let done = self.done.try_recv().ok()?;
+        self.busy = false;
+        Some(done)
+    }
+
+    /// Waits up to `timeout` for a round under way to finish.
+    pub fn wait(&mut self, timeout: Duration) -> Option<Done> {
+        if !self.busy {
+            return None;
+        }
+        let done = self.done.recv_timeout(timeout).ok()?;
+        self.busy = false;
+        Some(done)
+    }
+}
+
+pub const DEFAULT_TIMEOUT: Duration = TIMEOUT;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(server: &str) -> Settings {
+        Settings {
+            server: server.into(),
+            token: "t".into(),
+        }
+    }
+
+    #[test]
+    fn only_https_or_this_machine() {
+        for ok in [
+            "https://pact.example.org",
+            "https://pact.example.org/",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080/",
+            "http://localhost",
+        ] {
+            assert!(Server::new(&settings(ok), TIMEOUT).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://pact.example.org",
+            "http://localhost.example.org",
+            "http://127.0.0.1.example.org",
+            "ftp://x",
+            "",
+        ] {
+            assert!(Server::new(&settings(bad), TIMEOUT).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn report_matches_what_the_server_expects() {
+        let report = Report {
+            device_time: 5,
+            usage: vec![DayUsage {
+                day: NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+                seconds: BTreeMap::from([("Games".to_owned(), 60)]),
+                apps: BTreeMap::from([("game".to_owned(), 60)]),
+            }],
+            events: vec![ReportEvent {
+                at: 4,
+                message: "hi".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({
+                "device_time": 5,
+                "usage": [{"day": "2026-12-04", "seconds": {"Games": 60}, "apps": {"game": 60}}],
+                "events": [{"at": 4, "message": "hi"}],
+            })
+        );
+    }
+}

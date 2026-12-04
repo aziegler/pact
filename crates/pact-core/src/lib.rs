@@ -1,0 +1,25 @@
+//! Platform-independent rules for Pact: what the schedule means, and which
+//! configuration a device is allowed to believe.
+
+pub mod budget;
+pub mod sample;
+pub mod schedule;
+#[cfg(feature = "signing")]
+pub mod signed;
+
+/// Key types, re-exported so other crates needn't depend on the crypto crate.
+#[cfg(feature = "signing")]
+pub mod signed_key {
+    pub use ed25519_dalek::{SigningKey, VerifyingKey};
+}
+
+pub use budget::{
+    Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, Notice, OTHER_APPS, Review,
+};
+pub use sample::Sample;
+pub use schedule::{Config, ConfigError, NightWindow, Rules, Schedule, Warning, WarningTracker};
+#[cfg(feature = "signing")]
+pub use signed::{
+    SignedError, generate_key, public_key_from_text, public_key_to_text, sign_config, sign_removal,
+    signing_key_from_text, signing_key_to_text, verify_config, verify_removal,
+};

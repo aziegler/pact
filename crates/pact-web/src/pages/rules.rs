@@ -1,0 +1,501 @@
+//! The rules: night mode and budgets. The approver saves (the server signs a
+//! new version); a member proposes the change for approval.
+
+use chrono::{NaiveTime, Weekday};
+use dioxus::prelude::*;
+use pact_core::{Counting, Group, Limits, NightWindow, Rules as RuleSet, Schedule};
+
+use crate::api::{self, ConfigVersion, Created, Device, Saved};
+use crate::util::when;
+use crate::{Failure, use_me};
+
+const WEEK: [Weekday; 7] = [
+    Weekday::Mon,
+    Weekday::Tue,
+    Weekday::Wed,
+    Weekday::Thu,
+    Weekday::Fri,
+    Weekday::Sat,
+    Weekday::Sun,
+];
+
+fn starting_rules() -> RuleSet {
+    RuleSet {
+        night: Schedule {
+            windows: vec![],
+            warn_minutes: vec![15, 5, 1],
+            relock_seconds: 60,
+        },
+        limits: Limits::default(),
+    }
+}
+
+#[component]
+pub fn Rules() -> Element {
+    let mut config = use_resource(|| async {
+        let current = api::config().await?;
+        let devices = api::get::<Vec<Device>>("/api/devices").await?;
+        Ok::<_, api::ApiError>((current, devices))
+    });
+    match &*config.read() {
+        None => rsx! { p { class: "loading", "Loading…" } },
+        Some(Err(error)) => rsx! { Failure { error: error.clone() } },
+        Some(Ok((current, devices))) => {
+            let version = current.as_ref().map(|c| c.version);
+            let rules = current
+                .as_ref()
+                .map(|c| c.rules.clone())
+                .unwrap_or_else(starting_rules);
+            // Devices to choose from: the enrolled ones, and any name a
+            // window still lists, so it can be unticked.
+            let mut names: Vec<String> = devices
+                .iter()
+                .filter(|d| !d.revoked)
+                .map(|d| d.name.clone())
+                .collect();
+            for window in &rules.night.windows {
+                for name in &window.devices {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            rsx! {
+                // A new version remounts the editor and the list with fresh values.
+                div { key: "{version:?}",
+                    Editor {
+                        initial: rules,
+                        devices: names,
+                        version,
+                        on_saved: move |_| config.restart(),
+                    }
+                    VersionList {}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Editor(
+    initial: RuleSet,
+    devices: Vec<String>,
+    version: Option<u64>,
+    on_saved: EventHandler<()>,
+) -> Element {
+    let me = use_me();
+    let mut draft = use_signal(|| initial.clone());
+    // Bumped by "Undo changes" so the fields show the original values again.
+    let mut generation = use_signal(|| 0u32);
+    let mut note = use_signal(String::new);
+    let mut message = use_signal(|| None::<(bool, String)>);
+    let mut busy = use_signal(|| false);
+
+    let changed = *draft.read() != initial;
+    let problem = draft.read().validate().err().map(|e| e.to_string());
+    let next = version.map_or(1, |v| v + 1);
+    let approver = me.is_approver();
+
+    let reset_to = initial.clone();
+    let submit = move |_| {
+        let initial = reset_to.clone();
+        async move {
+            busy.set(true);
+            let rules = draft();
+            let result = if approver {
+                api::put::<_, Saved>("/api/config", &rules)
+                    .await
+                    .map(|saved| {
+                        format!(
+                            "Saved and signed as version {}. Devices pick it up within minutes.",
+                            saved.version
+                        )
+                    })
+            } else {
+                let body = serde_json::json!({ "rules": rules, "note": note() });
+                api::post::<_, Created>("/api/requests", &body)
+                    .await
+                    .map(|_| {
+                        "Sent for approval. You'll see the decision under Requests.".to_owned()
+                    })
+            };
+            busy.set(false);
+            match result {
+                Ok(text) => {
+                    message.set(Some((true, text)));
+                    if approver {
+                        on_saved.call(());
+                    } else {
+                        draft.set(initial.clone());
+                        note.set(String::new());
+                        generation += 1;
+                    }
+                }
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+        }
+    };
+
+    let rules = draft();
+    rsx! {
+        div { class: "title-row",
+            h1 { "Rules" }
+            span { class: "muted",
+                match version {
+                    Some(v) => rsx! { "Version {v}" },
+                    None => rsx! { "Nothing saved yet" },
+                }
+            }
+        }
+        if !approver {
+            p { class: "muted", "Changes you make here are sent as a request. They apply once approved." }
+        }
+
+        {
+            // Keyed so "Undo changes" rebuilds the fields with the original values.
+            rsx! {
+                div { key: "{generation}",
+                    NightSection { schedule: rules.night.clone(), devices: devices.clone(), draft }
+                    BudgetSection { limits: rules.limits.clone(), draft }
+                }
+            }
+        }
+
+        section { class: if changed { "card actions dirty" } else { "card actions" },
+            if let Some(problem) = &problem {
+                p { class: "error", "{problem}" }
+            }
+            if !approver {
+                label { "Why? (shown to the approver)"
+                    textarea { value: "{note}", oninput: move |e| note.set(e.value()), rows: "2" }
+                }
+            }
+            div { class: "buttons",
+                button {
+                    class: "primary",
+                    disabled: !changed || problem.is_some() || busy(),
+                    onclick: submit,
+                    if approver { "Save and sign as version {next}" } else { "Send for approval" }
+                }
+                button {
+                    disabled: !changed || busy(),
+                    onclick: move |_| {
+                        draft.set(initial.clone());
+                        generation += 1;
+                        message.set(None);
+                    },
+                    "Undo changes"
+                }
+            }
+            if let Some((ok, text)) = message() {
+                p { class: if ok { "success" } else { "error" }, "{text}" }
+            }
+        }
+    }
+}
+
+#[component]
+fn NightSection(schedule: Schedule, devices: Vec<String>, draft: Signal<RuleSet>) -> Element {
+    rsx! {
+        section { class: "card",
+            h2 { "Night mode" }
+            p { class: "muted", "Devices lock during these hours. A window can run past midnight." }
+            for (index, window) in schedule.windows.iter().cloned().enumerate() {
+                WindowRow { key: "{index}", index, window, devices: devices.clone(), draft }
+            }
+            button {
+                onclick: move |_| {
+                    draft.write().night.windows.push(NightWindow {
+                        days: WEEK.to_vec(),
+                        start: NaiveTime::from_hms_opt(22, 30, 0).expect("valid time"),
+                        end: NaiveTime::from_hms_opt(6, 30, 0).expect("valid time"),
+                        devices: vec![],
+                    });
+                },
+                "Add a window"
+            }
+            div { class: "fields",
+                label { "Warn before (minutes)"
+                    MinutesField {
+                        value: schedule.warn_minutes.clone(),
+                        on_change: move |list| draft.write().night.warn_minutes = list,
+                    }
+                }
+                label { "Lock again every (seconds)"
+                    NumberField {
+                        value: schedule.relock_seconds,
+                        on_change: move |n| draft.write().night.relock_seconds = n,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn WindowRow(
+    index: usize,
+    window: NightWindow,
+    devices: Vec<String>,
+    draft: Signal<RuleSet>,
+) -> Element {
+    let every = window.devices.is_empty();
+    rsx! {
+        div { class: "window",
+            div { class: "days",
+                for day in WEEK {
+                    label { class: "day",
+                        input {
+                            r#type: "checkbox",
+                            checked: window.days.contains(&day),
+                            onchange: move |e| {
+                                let mut rules = draft.write();
+                                let days = &mut rules.night.windows[index].days;
+                                days.retain(|d| *d != day);
+                                if e.checked() {
+                                    days.push(day);
+                                    days.sort_by_key(|d| d.num_days_from_monday());
+                                }
+                            },
+                        }
+                        "{day}"
+                    }
+                }
+            }
+            if !devices.is_empty() {
+                div { class: "days",
+                    span { class: "muted", "On:" }
+                    label { class: "day",
+                        input {
+                            r#type: "checkbox",
+                            checked: every,
+                            disabled: every,
+                            onchange: move |_| draft.write().night.windows[index].devices.clear(),
+                        }
+                        "every device"
+                    }
+                    for name in devices {
+                        {
+                            let ticked = window.devices.contains(&name);
+                            let device = name.clone();
+                            rsx! {
+                                label { class: "day", key: "{name}",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: ticked,
+                                        onchange: move |e| {
+                                            let mut rules = draft.write();
+                                            let list = &mut rules.night.windows[index].devices;
+                                            list.retain(|n| n != &device);
+                                            if e.checked() {
+                                                list.push(device.clone());
+                                            }
+                                        },
+                                    }
+                                    "{name}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            label { "From"
+                TimeField { value: window.start, on_change: move |t| draft.write().night.windows[index].start = t }
+            }
+            label { "to"
+                TimeField { value: window.end, on_change: move |t| draft.write().night.windows[index].end = t }
+            }
+            button { class: "link danger", onclick: move |_| { draft.write().night.windows.remove(index); }, "Remove" }
+        }
+    }
+}
+
+#[component]
+fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
+    rsx! {
+        section { class: "card",
+            h2 { "Daily budgets" }
+            p { class: "muted", "Apps in a group share one daily allowance. Program names are as Task Manager's Details tab shows them." }
+            div { class: "fields",
+                label { "New day starts at"
+                    TimeField { value: limits.day_starts, on_change: move |t| draft.write().limits.day_starts = t }
+                }
+                label { "Idle after (minutes)"
+                    NumberField { value: limits.idle_minutes, on_change: move |n| draft.write().limits.idle_minutes = n }
+                }
+            }
+            for (index, group) in limits.groups.iter().cloned().enumerate() {
+                GroupCard { key: "{index}", index, group, draft }
+            }
+            button {
+                onclick: move |_| {
+                    let mut rules = draft.write();
+                    let number = rules.limits.groups.len() + 1;
+                    rules.limits.groups.push(Group {
+                        name: format!("Group {number}"),
+                        apps: vec![],
+                        daily_minutes: 60,
+                        counting: Counting::Foreground,
+                        warn_minutes: vec![15, 5],
+                        grace_minutes: 0,
+                    });
+                },
+                "Add a group"
+            }
+        }
+    }
+}
+
+#[component]
+fn GroupCard(index: usize, group: Group, draft: Signal<RuleSet>) -> Element {
+    rsx! {
+        div { class: "group",
+            div { class: "fields",
+                label { "Name"
+                    input {
+                        value: "{group.name}",
+                        onchange: move |e| draft.write().limits.groups[index].name = e.value().trim().to_owned(),
+                    }
+                }
+                label { "Minutes a day"
+                    NumberField { value: group.daily_minutes, on_change: move |n| draft.write().limits.groups[index].daily_minutes = n }
+                }
+                label { "Extra minutes to finish"
+                    NumberField { value: group.grace_minutes, on_change: move |n| draft.write().limits.groups[index].grace_minutes = n }
+                }
+                label { "Warn before (minutes)"
+                    MinutesField {
+                        value: group.warn_minutes.clone(),
+                        on_change: move |list| draft.write().limits.groups[index].warn_minutes = list,
+                    }
+                }
+                label { "Count time"
+                    select {
+                        value: if group.counting == Counting::Running { "running" } else { "foreground" },
+                        onchange: move |e| {
+                            draft.write().limits.groups[index].counting =
+                                if e.value() == "running" { Counting::Running } else { Counting::Foreground };
+                        },
+                        option { value: "foreground", "While on screen and in use" }
+                        option { value: "running", "Whenever open" }
+                    }
+                }
+            }
+            label { "Programs, one per line"
+                textarea {
+                    rows: "3",
+                    value: group.apps.join("\n"),
+                    onchange: move |e| {
+                        draft.write().limits.groups[index].apps = e
+                            .value()
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                    },
+                }
+            }
+            button { class: "link danger", onclick: move |_| { draft.write().limits.groups.remove(index); }, "Remove this group" }
+        }
+    }
+}
+
+#[component]
+fn TimeField(value: NaiveTime, on_change: EventHandler<NaiveTime>) -> Element {
+    rsx! {
+        input {
+            r#type: "time",
+            value: value.format("%H:%M").to_string(),
+            onchange: move |e| {
+                if let Ok(time) = NaiveTime::parse_from_str(&e.value(), "%H:%M") {
+                    on_change.call(time);
+                }
+            },
+        }
+    }
+}
+
+#[component]
+fn NumberField(value: u32, on_change: EventHandler<u32>) -> Element {
+    rsx! {
+        input {
+            r#type: "number",
+            min: "0",
+            inputmode: "numeric",
+            value: "{value}",
+            onchange: move |e| {
+                if let Ok(number) = e.value().trim().parse::<u32>() {
+                    on_change.call(number);
+                }
+            },
+        }
+    }
+}
+
+/// A list such as "15, 5, 1". Keeps what was typed until it makes sense.
+#[component]
+fn MinutesField(value: Vec<u32>, on_change: EventHandler<Vec<u32>>) -> Element {
+    let joined = value
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut text = use_signal(|| joined.clone());
+    let mut invalid = use_signal(|| false);
+    rsx! {
+        input {
+            class: if invalid() { "invalid" } else { "" },
+            value: "{text}",
+            placeholder: "15, 5, 1",
+            oninput: move |e| text.set(e.value()),
+            onchange: move |e| {
+                let parsed: Result<Vec<u32>, _> = e
+                    .value()
+                    .split([',', ' '])
+                    .filter(|part| !part.is_empty())
+                    .map(str::parse::<u32>)
+                    .collect();
+                match parsed {
+                    Ok(list) => {
+                        invalid.set(false);
+                        on_change.call(list);
+                    }
+                    Err(_) => invalid.set(true),
+                }
+            },
+        }
+        if invalid() {
+            span { class: "error small", "Use whole numbers separated by commas." }
+        }
+    }
+}
+
+#[component]
+fn VersionList() -> Element {
+    let versions = use_resource(|| async { api::get::<Vec<ConfigVersion>>("/api/configs").await });
+    let list = match &*versions.read() {
+        Some(Ok(list)) => list.clone(),
+        _ => return rsx! {},
+    };
+    if list.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        section { class: "card",
+            h2 { "Earlier versions" }
+            ul { class: "events",
+                for version in list.into_iter().take(15) {
+                    li { key: "{version.version}",
+                        span { class: "device", "v{version.version}" }
+                        span { class: "muted time", "{when(version.created_at)}" }
+                        span {
+                            "by {version.created_by}"
+                            if let Some(request) = version.request_id { ", from request #{request}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pact-agent",
+    "crates/pact-core",
+    "crates/pact-admin",
+    "crates/pact-linux",
+    "crates/pact-server",
+    "crates/pact-web",
+    "crates/pact-windows",
+]
+# pact-web is browser-only: build it with `dx build`, not plain cargo.
+default-members = [
+    "crates/pact-agent",
+    "crates/pact-core",
+    "crates/pact-admin",
+    "crates/pact-linux",
+    "crates/pact-server",
+    "crates/pact-windows",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = true
+strip = true

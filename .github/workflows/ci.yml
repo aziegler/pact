@@ -1,0 +1,125 @@
+# Checks every push and pull request, builds everything, and deploys the
+# server and dashboard to the VPS when main changes.
+#
+# Repository settings it uses (Settings → Secrets and variables → Actions):
+#   variable PACT_PUBLIC_KEY     built into the Windows and Linux programs
+#   variable DEPLOY_HOST         the VPS's name; no deploy while it's unset
+#   variable DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan <host>`
+#   secret   DEPLOY_SSH_KEY      private key of the VPS's deploy user
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DX_VERSION: 0.7.10
+  DX_SHA256: 4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7
+
+jobs:
+  check:
+    name: Format, lint, test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  build:
+    name: Build
+    needs: check
+    runs-on: ubuntu-24.04
+    env:
+      PACT_PUBLIC_KEY: ${{ vars.PACT_PUBLIC_KEY }}
+      PACT_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, x86_64-pc-windows-gnu, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Linkers for static Linux and Windows
+        run: sudo apt-get update && sudo apt-get install -y musl-tools gcc-mingw-w64-x86-64
+      - name: Dioxus CLI
+        run: |
+          curl -sSfL -o dx.tar.gz \
+            "https://github.com/DioxusLabs/dioxus/releases/download/v$DX_VERSION/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$DX_SHA256  dx.tar.gz" | sha256sum --check
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf dx.tar.gz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Server, statically linked
+        run: cargo build --release --locked -p pact-server --target x86_64-unknown-linux-musl
+      - name: Dashboard
+        run: dx build --release --platform web -p pact-web
+      - name: Package the server
+        run: |
+          mkdir -p out/server
+          cp target/x86_64-unknown-linux-musl/release/pact-server out/server/
+          cp -r target/dx/pact-web/release/web/public out/server/web
+          tar -czf out/pact-server.tar.gz -C out/server .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pact-server
+          path: out/pact-server.tar.gz
+          retention-days: 30
+
+      - name: Device programs
+        if: env.PACT_PUBLIC_KEY != ''
+        run: |
+          cargo build --release --locked -p pact-windows --target x86_64-pc-windows-gnu
+          cargo build --release --locked -p pact-linux --target x86_64-unknown-linux-musl
+          mkdir -p out/devices
+          cp target/x86_64-pc-windows-gnu/release/pact-{service,helper,setup}.exe out/devices/
+          cp target/x86_64-unknown-linux-musl/release/pact-linux out/devices/
+      - uses: actions/upload-artifact@v7
+        if: env.PACT_PUBLIC_KEY != ''
+        with:
+          name: pact-devices
+          path: out/devices
+          retention-days: 30
+
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: pact-server
+          path: out
+      - name: SSH access
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 0700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy
+          chmod 0600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Upload, switch and check
+        env:
+          HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          ssh -i ~/.ssh/deploy "deploy@$HOST" 'cat > /opt/pact/incoming.tar.gz' < out/pact-server.tar.gz
+          ssh -i ~/.ssh/deploy "deploy@$HOST" bash -s -- "$GITHUB_SHA" < deploy/release.sh

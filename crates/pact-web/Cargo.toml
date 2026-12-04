@@ -1,0 +1,13 @@
+[package]
+name = "pact-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
+dioxus = { version = "0.7", features = ["router", "web"] }
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+pact-core = { path = "../pact-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

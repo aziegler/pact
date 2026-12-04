@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "night": {
+    "windows": [
+      {
+        "days": ["Sun", "Mon", "Tue", "Wed", "Thu"],
+        "start": "12:30",
+        "end": "12:45"
+      },
+      {
+        "days": ["Fri", "Sat"],
+        "start": "23:30",
+        "end": "07:30"
+      }
+    ],
+    "warn_minutes": [30, 25, 20, 15, 5, 1],
+    "relock_seconds": 60
+  }
+}

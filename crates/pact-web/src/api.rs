@@ -1,0 +1,182 @@
+//! Calls to pact-server's JSON API, and the shapes it answers with.
+
+use std::fmt;
+
+use gloo_net::http::{Request, Response};
+use pact_core::Rules;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApiError {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+    Message(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::Unauthenticated => write!(f, "You're logged out."),
+            ApiError::Forbidden => write!(f, "Your account isn't allowed to do this."),
+            ApiError::NotFound => write!(f, "Not found."),
+            ApiError::Message(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+async fn finish<T: DeserializeOwned>(response: Result<Response, gloo_net::Error>) -> ApiResult<T> {
+    let response =
+        response.map_err(|e| ApiError::Message(format!("Can't reach the server: {e}")))?;
+    let status = response.status();
+    match status {
+        401 => Err(ApiError::Unauthenticated),
+        403 => Err(ApiError::Forbidden),
+        404 => Err(ApiError::NotFound),
+        204 => serde_json::from_str("null").map_err(|e| ApiError::Message(e.to_string())),
+        200..=299 => response
+            .json::<T>()
+            .await
+            .map_err(|e| ApiError::Message(format!("Unexpected answer: {e}"))),
+        _ => {
+            let message = response
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|body| body["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("The server answered {status}."));
+            Err(ApiError::Message(message))
+        }
+    }
+}
+
+pub async fn get<T: DeserializeOwned>(path: &str) -> ApiResult<T> {
+    finish(Request::get(path).send().await).await
+}
+
+pub async fn post<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> ApiResult<T> {
+    let request = Request::post(path)
+        .json(body)
+        .map_err(|e| ApiError::Message(e.to_string()))?;
+    finish(request.send().await).await
+}
+
+pub async fn put<B: Serialize, T: DeserializeOwned>(path: &str, body: &B) -> ApiResult<T> {
+    let request = Request::put(path)
+        .json(body)
+        .map_err(|e| ApiError::Message(e.to_string()))?;
+    finish(request.send().await).await
+}
+
+/// `Ok(None)` when no config has been saved yet.
+pub async fn config() -> ApiResult<Option<ConfigView>> {
+    match get::<ConfigView>("/api/config").await {
+        Ok(config) => Ok(Some(config)),
+        Err(ApiError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Approver,
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Me {
+    pub id: i64,
+    pub name: String,
+    pub role: Role,
+}
+
+impl Me {
+    pub fn is_approver(&self) -> bool {
+        self.role == Role::Approver
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ConfigView {
+    pub version: u64,
+    pub rules: Rules,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ConfigVersion {
+    pub version: u64,
+    pub created_at: i64,
+    pub created_by: String,
+    pub request_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ChangeRequest {
+    pub id: i64,
+    pub proposed_by: String,
+    pub base_version: Option<u64>,
+    pub rules: Value,
+    pub note: String,
+    pub status: String,
+    pub created_at: i64,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    pub decision_note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Device {
+    pub id: i64,
+    pub name: String,
+    pub revoked: bool,
+    pub created_at: i64,
+    pub last_seen: Option<i64>,
+    pub config_version: Option<u64>,
+    pub clock_offset: Option<i64>,
+}
+
+/// Time in one program, on one device and day.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AppRow {
+    pub device: String,
+    pub day: String,
+    pub app: String,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct UsageRow {
+    pub device: String,
+    pub day: String,
+    pub group: String,
+    pub seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Event {
+    pub id: i64,
+    pub device: Option<String>,
+    pub at: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Created {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewDevice {
+    pub id: i64,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Saved {
+    pub version: u64,
+}

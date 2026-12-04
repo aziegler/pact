@@ -1,0 +1,193 @@
+//! The last 30 days, one small chart per group with its daily limit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{Days, NaiveDate};
+use dioxus::prelude::*;
+
+use super::programs::ProgramList;
+use crate::Failure;
+use crate::api::{self, AppRow, UsageRow};
+use crate::util::{budget_today, duration, short_day};
+
+const DAYS: u64 = 30;
+
+#[component]
+pub fn History() -> Element {
+    let data = use_resource(|| async {
+        let config = api::config().await?;
+        let limits = config.map(|c| c.rules.limits).unwrap_or_default();
+        let to = budget_today(&limits);
+        let from = to.checked_sub_days(Days::new(DAYS - 1)).unwrap_or(to);
+        let rows = api::get::<Vec<UsageRow>>(&format!("/api/usage?from={from}&to={to}")).await?;
+        let apps = api::get::<Vec<AppRow>>(&format!("/api/apps?from={from}&to={to}")).await?;
+        Ok::<_, api::ApiError>((limits, from, rows, apps))
+    });
+    // None shows every device added up.
+    let mut device = use_signal(|| None::<String>);
+    let (limits, from, rows, apps) = match &*data.read() {
+        None => return rsx! { p { class: "loading", "Loading…" } },
+        Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
+        Some(Ok(data)) => data.clone(),
+    };
+
+    let days: Vec<NaiveDate> = (0..DAYS)
+        .filter_map(|offset| from.checked_add_days(Days::new(offset)))
+        .collect();
+    // Devices with usage in these days, including revoked ones.
+    let devices: BTreeSet<String> = rows
+        .iter()
+        .map(|row| row.device.clone())
+        .chain(apps.iter().map(|row| row.device.clone()))
+        .collect();
+    let selected = device().filter(|name| devices.contains(name));
+
+    // Seconds per group and day, for the chosen device or all of them.
+    let mut per_group: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| selected.as_ref().is_none_or(|name| &row.device == name))
+    {
+        *per_group
+            .entry(row.group.clone())
+            .or_default()
+            .entry(row.day.clone())
+            .or_default() += row.seconds;
+    }
+    let mut groups: Vec<(String, Option<u32>)> = limits
+        .groups
+        .iter()
+        .map(|g| (g.name.clone(), Some(g.daily_minutes)))
+        .collect();
+    for name in per_group.keys() {
+        if !groups.iter().any(|(g, _)| g == name) {
+            groups.push((name.clone(), None));
+        }
+    }
+
+    rsx! {
+        div { class: "title-row",
+            h1 { "Last {DAYS} days" }
+            if devices.len() > 1 {
+                label { class: "inline",
+                    "Device"
+                    select {
+                        value: selected.clone().unwrap_or_default(),
+                        onchange: move |e| {
+                            let value = e.value();
+                            device.set((!value.is_empty()).then_some(value));
+                        },
+                        option { value: "", "All devices" }
+                        for name in devices.iter() {
+                            option { key: "{name}", value: "{name}", "{name}" }
+                        }
+                    }
+                }
+            }
+        }
+        if groups.is_empty() {
+            p { class: "muted", "Nothing to show yet." }
+        }
+        for (name, limit) in groups {
+            {
+                let by_day = per_group.get(&name).cloned().unwrap_or_default();
+                let values: Vec<(NaiveDate, u64)> = days
+                    .iter()
+                    .map(|day| (*day, by_day.get(&day.to_string()).copied().unwrap_or(0)))
+                    .collect();
+                rsx! { GroupChart { key: "{name}", name: name.clone(), limit, values } }
+            }
+        }
+        ProgramList {
+            title: "Programs",
+            rows: apps
+                .iter()
+                .filter(|row| selected.as_ref().is_none_or(|name| &row.device == name))
+                .cloned()
+                .collect::<Vec<_>>(),
+            groups: limits.groups.clone(),
+            per_day: true,
+        }
+    }
+}
+
+#[component]
+fn GroupChart(name: String, limit: Option<u32>, values: Vec<(NaiveDate, u64)>) -> Element {
+    const WIDTH: f64 = 640.0;
+    const HEIGHT: f64 = 150.0;
+    const LEFT: f64 = 8.0;
+    const BOTTOM: f64 = 22.0;
+    const TOP: f64 = 16.0;
+
+    let limit_seconds = limit.map(|m| u64::from(m) * 60);
+    let peak = values.iter().map(|(_, s)| *s).max().unwrap_or(0);
+    let scale_max = peak.max(limit_seconds.unwrap_or(0)).max(600) as f64 * 1.1;
+    let plot_height = HEIGHT - BOTTOM - TOP;
+    let slot = (WIDTH - LEFT * 2.0) / values.len().max(1) as f64;
+    let y = move |seconds: u64| TOP + plot_height - seconds as f64 / scale_max * plot_height;
+
+    let total: u64 = values.iter().map(|(_, s)| s).sum();
+    let used_days = values.iter().filter(|(_, s)| *s > 0).count().max(1);
+    let average = total / used_days as u64;
+    let last = values.len().saturating_sub(1);
+
+    rsx! {
+        section { class: "card chart",
+            div { class: "chart-head",
+                h2 { "{name}" }
+                span { class: "muted",
+                    if total == 0 { "not used" } else { "average {duration(average)} on days used" }
+                    if let Some(limit) = limit_seconds { ", limit {duration(limit)}" }
+                }
+            }
+            svg {
+                view_box: "0 0 {WIDTH} {HEIGHT}",
+                role: "img",
+                "aria-label": "Daily use of {name}",
+                for (index, (day, seconds)) in values.iter().enumerate() {
+                    {
+                        let x = LEFT + index as f64 * slot + slot * 0.15;
+                        let top = y(*seconds);
+                        let over = limit_seconds.is_some_and(|l| *seconds > l);
+                        let class = if over { "bar over" } else { "bar" };
+                        let label = format!("{}: {}", day.format("%a %-d %b"), duration(*seconds));
+                        rsx! {
+                            rect {
+                                class,
+                                x: "{x}",
+                                y: "{top}",
+                                width: "{slot * 0.7}",
+                                height: "{(TOP + plot_height - top).max(0.0)}",
+                                rx: "2",
+                                title { "{label}" }
+                            }
+                        }
+                    }
+                }
+                if let Some(limit) = limit_seconds {
+                    line {
+                        class: "limit",
+                        x1: "{LEFT}", x2: "{WIDTH - LEFT}",
+                        y1: "{y(limit)}", y2: "{y(limit)}",
+                    }
+                }
+                line {
+                    class: "axis",
+                    x1: "{LEFT}", x2: "{WIDTH - LEFT}",
+                    y1: "{TOP + plot_height}", y2: "{TOP + plot_height}",
+                }
+                for index in [0, last / 2, last] {
+                    if let Some((day, _)) = values.get(index) {
+                        text {
+                            class: "tick",
+                            x: "{LEFT + index as f64 * slot + slot / 2.0}",
+                            y: "{HEIGHT - 6.0}",
+                            text_anchor: "middle",
+                            "{short_day(day)}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
