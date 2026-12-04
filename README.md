@@ -51,19 +51,27 @@ server; until it knows it, it applies every window.
 
 ### Windows
 
-Add the PC on the dashboard's Devices page and copy its token. Copy
-`pact-service.exe`, `pact-helper.exe` and `pact-setup.exe` (from `dist/`, or
-the `pact-devices` download of a CI run) to the PC. In a terminal opened as
-administrator, in that folder:
+Add the PC on the dashboard's Devices page: it shows a pairing code, valid
+for 15 minutes, and a link to download the programs. On the PC, unzip them,
+double-click `pact-setup.exe`, accept the administrator prompt, and type the
+code. The server's address is built in by CI; press Enter to keep it.
+
+Setup trades the code for the device's token, installs the service, and waits
+for the rules from the server. From then on, rules change on the dashboard.
+Double-clicking `pact-setup.exe` on a PC where Pact is installed moves it to
+the server and code you type, such as after "New code" on the Devices page.
+
+The same from a terminal opened as administrator (a device token works in
+place of the code):
 
 ```bat
-pact-setup install https://pact.example.org <device token>
+pact-setup install https://pact.example.org K7M4-QX2P
+pact-setup enroll https://pact.example.org K7M4-QX2P
 pact-setup status
 ```
 
-It checks the token, installs the service, and waits for the rules from the
-server. From then on, rules change on the dashboard. To move the PC to another
-server or token: `pact-setup enroll <server> <token>`.
+A device moving to another server takes that server's first rules even if
+their version is lower, since each server counts from 1; the move is reported.
 
 **Without a server**, sign rules on your machine from a copy of
 `examples/night.json`:
@@ -191,7 +199,7 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 | History | 30 days per group, days over the limit in orange |
 | Rules | Night windows and budget groups. The approver saves (signs a new version); a member sends the change as a request with a note |
 | Requests | Each proposal as a list of what it changes, with Approve and Reject for the approver |
-| Devices | Status, adding a device (the token is shown once) and revoking one |
+| Devices | Status; adding a device or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
 | Account | Notifications for this browser, password change; for the approver, people and adding someone |
 
 Pages work on a phone and follow the system's light or dark setting.
@@ -227,10 +235,11 @@ The API, all under `/api`:
 | `GET configs` | logged in | Every version, who made it, and from which request |
 | `GET requests`, `POST requests` | logged in | Proposed changes |
 | `POST requests/{id}/approve`, `…/reject` | approver | Decide; approving signs a new version |
-| `GET devices`, `POST devices`, `POST devices/{id}/revoke` | logged in / approver | Enrolling shows the device token once |
+| `GET devices`, `POST devices`, `POST devices/{id}/pair`, `POST devices/{id}/revoke` | logged in / approver | Adding shows the device token and a pairing code once; `pair` makes a new code |
 | `GET usage?from=&to=`, `GET events?limit=` | logged in | Totals per device, day and group; device events |
 | `GET apps?from=&to=` | logged in | Time per device, day and program |
 | `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
+| `POST device/pair` | anyone with a code | Trades a pairing code for a new device token, once; at most 10 wrong codes a minute in all |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
 
 The server keeps the highest usage it has seen for each day, and records a
@@ -244,7 +253,9 @@ GitHub Actions (`.github/workflows/ci.yml`) checks formatting, runs clippy
 and every test on each push and pull request, then builds:
 
 - `pact-server`, a static Linux binary, packed with the dashboard;
-- the Windows programs and `pact-linux`, once `PACT_PUBLIC_KEY` is set.
+- the Windows programs and `pact-linux`, once `PACT_PUBLIC_KEY` is set, with
+  `https://<DEPLOY_HOST>` built in as their server. They're also put in the
+  server's release, for the Devices page to offer.
 
 They're attached to each run for 30 days. On a push to `main` it also deploys
 the server to the VPS, once `DEPLOY_HOST` is set.
@@ -302,11 +313,14 @@ except the Windows-only parts goes through the same code.
 ```sh
 cargo build --release -p pact-linux     # keys/pact.pub is built in
 target/release/pact-linux sample        # names of the programs you put in front
-target/release/pact-linux enroll https://pact.example.org <token from Devices>
-target/release/pact-linux run           # in this terminal, Ctrl+C to stop
-target/release/pact-linux install       # or: at every login, as a systemd user service
+target/release/pact-linux install https://pact.example.org K7M4-QX2P   # enroll, run at every login
 target/release/pact-linux status        # rules, today's usage, last report
 ```
+
+The code comes from the dashboard's Devices page, which also offers
+`pact-linux` to download, with the server's address built in (then
+`pact-linux install K7M4-QX2P` is enough). `enroll` alone changes the server
+or token; `run` runs in the terminal instead of as a service.
 
 For a server on this machine, `http://127.0.0.1:8080` works too. Any other
 address must use `https://`, so the token never travels in the clear.
@@ -345,7 +359,7 @@ Prepare first, because night mode can get in your way:
 
 | # | Do this | Expect |
 |---|---|---|
-| 1 | `pact-setup install <server> <token>` then `status` | Service running, rules from the server, "started helper" in the log; the dashboard shows the PC reporting within a minute |
+| 1 | Download from the Devices page, double-click `pact-setup.exe`, type the code; then `pact-setup status` | Service running, rules from the server, "started helper" in the log; the dashboard shows the PC reporting within a minute |
 | 2 | Look at Settings > Apps | No Pact entry |
 | 3 | End `pact-helper.exe` in Task Manager | Comes back within seconds |
 | 4 | End `pact-service.exe` from an elevated Task Manager | Comes back within about 5 seconds, and exactly one helper is acting |

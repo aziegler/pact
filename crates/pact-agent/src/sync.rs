@@ -86,22 +86,68 @@ pub struct Server {
     token: String,
 }
 
+/// The server's address without a trailing slash. Refuses plain HTTP except
+/// to this machine, so tokens aren't sent in the clear.
+pub fn server_address(typed: &str) -> Result<String, String> {
+    let base = typed.trim().trim_end_matches('/').to_owned();
+    let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|prefix| {
+            base.strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+        });
+    if !base.starts_with("https://") && !local {
+        return Err(format!(
+            "the server address must start with https:// (got {base})"
+        ));
+    }
+    Ok(base)
+}
+
+/// Joins a server with a pairing code from the dashboard, or a device token.
+/// Returns the settings to save and this device's name there.
+pub fn enroll(server: &str, code_or_token: &str) -> Result<(Settings, String), String> {
+    let base = server_address(server)?;
+    let token = match pact_core::pairing::normalize(code_or_token) {
+        Some(code) => pair(&base, &code)?,
+        None => code_or_token.trim().to_owned(),
+    };
+    let settings = Settings {
+        server: base,
+        token,
+    };
+    let answer = Server::new(&settings, TIMEOUT)?.hello(chrono::Utc::now().timestamp())?;
+    let name = answer
+        .device
+        .ok_or("the server didn't give this device's name")?;
+    Ok((settings, name))
+}
+
+/// Trades a pairing code for a device token.
+fn pair(base: &str, code: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Paired {
+        token: String,
+    }
+    let mut response = http_agent(TIMEOUT)
+        .post(format!("{base}/api/device/pair"))
+        .send_json(serde_json::json!({ "code": code }))
+        .map_err(|e| format!("could not reach the server: {e}"))?;
+    match response.status().as_u16() {
+        200 => response
+            .body_mut()
+            .read_json::<Paired>()
+            .map(|p| p.token)
+            .map_err(|e| format!("unexpected answer from the server: {e}")),
+        status => Err(refusal(status, &mut response)),
+    }
+}
+
 impl Server {
     /// Refuses plain HTTP except to this machine, so the token isn't sent in
     /// the clear.
     pub fn new(settings: &Settings, timeout: Duration) -> Result<Self, String> {
-        let base = settings.server.trim().trim_end_matches('/').to_owned();
-        let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|prefix| {
-                base.strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-            });
-        if !base.starts_with("https://") && !local {
-            return Err(format!(
-                "the server address must start with https:// (got {base})"
-            ));
-        }
+        let base = server_address(&settings.server)?;
         if settings.token.trim().is_empty() {
             return Err("the device token is empty".into());
         }
@@ -110,6 +156,10 @@ impl Server {
             base,
             token: settings.token.trim().to_owned(),
         })
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// For the last report when stopping, which mustn't hold things up.

@@ -43,6 +43,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/requests/{id}/reject", post(reject_request))
         .route("/api/devices", get(list_devices).post(create_device))
         .route("/api/devices/{id}/revoke", post(revoke_device))
+        .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
         .route("/api/apps", get(get_apps))
         .route("/api/events", get(get_events))
@@ -51,6 +52,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/push/{id}/test", post(test_push))
         .route("/api/device/config", get(device_config))
         .route("/api/device/report", post(device_report))
+        .route("/api/device/pair", post(device_pair))
         // Unknown API paths answer in JSON, not with the dashboard's page.
         .route("/api/{*rest}", any(|| async { ApiError::NotFound }))
         .with_state(state)
@@ -443,31 +445,136 @@ struct NewDevice {
     name: String,
 }
 
-/// The token is shown once, here. Only its hash is stored.
+/// How long a pairing code can be used.
+const PAIRING_LIFETIME: i64 = 15 * 60;
+/// Wrong pairing codes allowed per minute, from anyone, before refusing all
+/// tries for a while. With 30^8 possible codes, guessing one is hopeless.
+const PAIR_FAILURES_PER_MINUTE: usize = 10;
+
+/// Gives the device a new pairing code, replacing any earlier one.
+fn new_pairing(db: &Connection, device: i64) -> ApiResult<(String, i64)> {
+    let mut random = [0u8; pact_core::pairing::LENGTH];
+    getrandom::fill(&mut random).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let code = pact_core::pairing::from_random(&random);
+    let expires = now() + PAIRING_LIFETIME;
+    db.execute(
+        "UPDATE devices SET pair_hash = ?1, pair_expires = ?2 WHERE id = ?3",
+        params![token_hash(&code), expires, device],
+    )?;
+    Ok((pact_core::pairing::display(&code), expires))
+}
+
+/// The token and a pairing code are shown once, here. Only hashes are
+/// stored. Pairing gives the device a new token, so either works, not both.
 async fn create_device(
     State(state): State<Shared>,
     _: Approver,
     Json(body): Json<NewDevice>,
 ) -> ApiResult<Json<Value>> {
-    if body.name.trim().is_empty() {
+    let name = body.name.trim();
+    if name.is_empty() {
         return Err(ApiError::BadRequest("the name can't be empty".into()));
     }
     let (token, hash) = new_token()?;
     let db = state.db();
     db.execute(
         "INSERT INTO devices (name, token_hash, created_at) VALUES (?1, ?2, ?3)",
-        params![body.name, hash, now()],
+        params![name, hash, now()],
     )
-    .map_err(|_| ApiError::Conflict(format!("a device called {:?} exists", body.name)))?;
-    Ok(Json(
-        json!({ "id": db.last_insert_rowid(), "token": token }),
-    ))
+    .map_err(|_| ApiError::Conflict(format!("a device called {name:?} exists")))?;
+    let id = db.last_insert_rowid();
+    let (code, expires) = new_pairing(&db, id)?;
+    Ok(Json(json!({
+        "id": id,
+        "token": token,
+        "code": code,
+        "code_expires": expires,
+    })))
+}
+
+/// A new pairing code, such as when the last one expired or a PC is
+/// reinstalled. The device's current token stops working once it's used.
+async fn pair_again(
+    State(state): State<Shared>,
+    _: Approver,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let revoked: bool = db
+        .query_row("SELECT revoked FROM devices WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    if revoked {
+        return Err(ApiError::Conflict("this device is revoked".into()));
+    }
+    let (code, expires) = new_pairing(&db, id)?;
+    Ok(Json(json!({ "code": code, "code_expires": expires })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pairing {
+    code: String,
+}
+
+/// Trades a pairing code for a new device token. No login: the code is the
+/// proof, and it works once.
+async fn device_pair(
+    State(state): State<Shared>,
+    Json(body): Json<Pairing>,
+) -> ApiResult<Json<Value>> {
+    let at = now();
+    {
+        let mut failures = state.pair_failures();
+        while failures.front().is_some_and(|t| at - t >= 60) {
+            failures.pop_front();
+        }
+        if failures.len() >= PAIR_FAILURES_PER_MINUTE {
+            return Err(ApiError::TooManyRequests(
+                "too many wrong codes: wait a minute and try again".into(),
+            ));
+        }
+    }
+    let wrong = |state: &Shared| {
+        state.pair_failures().push_back(at);
+        ApiError::BadRequest("unknown or expired code: make a new one on the Devices page".into())
+    };
+    let Some(code) = pact_core::pairing::normalize(&body.code) else {
+        return Err(wrong(&state));
+    };
+    let (token, hash) = new_token()?;
+    let device = {
+        let db = state.db();
+        let found: Option<(i64, String)> = db
+            .query_row(
+                "SELECT id, name FROM devices
+                 WHERE pair_hash = ?1 AND pair_expires > ?2 AND revoked = 0",
+                params![token_hash(&code), at],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, _)) = &found {
+            db.execute(
+                "UPDATE devices SET token_hash = ?1, pair_hash = NULL, pair_expires = NULL
+                 WHERE id = ?2",
+                params![hash, id],
+            )?;
+        }
+        found
+    };
+    let Some((_, name)) = device else {
+        return Err(wrong(&state));
+    };
+    Ok(Json(json!({ "token": token, "device": name })))
 }
 
 async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Vec<Value>>> {
     let db = state.db();
     let mut statement = db.prepare(
-        "SELECT id, name, revoked, created_at, last_seen, config_version, clock_offset
+        "SELECT id, name, revoked, created_at, last_seen, config_version, clock_offset,
+                pair_expires
          FROM devices ORDER BY id",
     )?;
     let rows = statement
@@ -480,6 +587,7 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
                 "last_seen": row.get::<_, Option<i64>>(4)?,
                 "config_version": row.get::<_, Option<i64>>(5)?,
                 "clock_offset": row.get::<_, Option<i64>>(6)?,
+                "pairing_until": row.get::<_, Option<i64>>(7)?.filter(|t| *t > now()),
             }))
         })?
         .collect::<Result<_, _>>()?;

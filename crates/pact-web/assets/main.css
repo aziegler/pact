@@ -252,3 +252,11 @@ ul.subscriptions li { border-bottom: 1px solid var(--line); padding: 0.5rem 0; }
 ul.subscriptions li:last-child { border-bottom: none; }
 ul.subscriptions .topics { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin-top: 0.35rem; }
 label.check { flex-direction: row; align-items: center; gap: 0.4rem; color: var(--text); }
+
+/* Pairing */
+
+.token strong.code { font-family: ui-monospace, monospace; font-size: 1.4rem; letter-spacing: 0.08em; }
+.token ol { padding-left: 1.4rem; }
+.token li { margin: 0.3rem 0; }
+.token h3 { margin: 1rem 0 0.25rem; font-size: 1rem; }
+.token details { margin-top: 1rem; }

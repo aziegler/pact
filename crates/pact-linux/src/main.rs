@@ -19,19 +19,23 @@ use serde::{Deserialize, Serialize};
 use crate::platform::Linux;
 
 const BUILT_IN_KEY: &str = env!("PACT_BUILT_IN_KEY");
+/// The server to enroll with when none is given; may be empty.
+const BUILT_IN_SERVER: &str = env!("PACT_BUILT_IN_SERVER");
 const TICK: Duration = Duration::from_secs(1);
 const UNIT: &str = "pact.service";
 
 const USAGE: &str = "\
 usage:
-  pact-linux enroll <server-url> <device-token>   report to a server (token from the dashboard)
-  pact-linux apply <signed-config>                 use a config signed with pact-admin
-  pact-linux run                                   run in this terminal
-  pact-linux status                                rules, today's usage, sync
-  pact-linux sample                                what's in front, for 10 seconds: names for groups
-  pact-linux install                               run at login, as a systemd user service
-  pact-linux uninstall                             stop it and remove the service
+  pact-linux install [<server-url>] <code>   enroll, then run at every login (systemd user service)
+  pact-linux enroll [<server-url>] <code>    report to a server, or another one
+  pact-linux apply <signed-config>           use a config signed with pact-admin
+  pact-linux run                             run in this terminal
+  pact-linux status                          rules, today's usage, sync
+  pact-linux sample                          what's in front, for 10 seconds: names for groups
+  pact-linux install                         run at every login, as already enrolled
+  pact-linux uninstall                       stop it and remove the service
 
+<code> is the pairing code from the dashboard's Devices page, or a device token.
 Files are in $PACT_DIR, else $XDG_STATE_HOME/pact, else ~/.local/state/pact.";
 
 /// `agent.json`: the agent's settings, plus how to lock on this machine.
@@ -48,12 +52,17 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["enroll", server, token] => enroll(server, token),
+        ["enroll", server, code] => enroll(server, code),
+        ["enroll", code] => built_in_server().and_then(|server| enroll(&server, code)),
         ["apply", file] => apply(Path::new(file)),
         ["run"] => run(),
         ["status"] => status(),
         ["sample"] => sample(),
         ["install"] => install(),
+        ["install", server, code] => enroll(server, code).and_then(|()| install()),
+        ["install", code] => built_in_server()
+            .and_then(|server| enroll(&server, code))
+            .and_then(|()| install()),
         ["uninstall"] => uninstall(),
         _ => {
             eprintln!("{USAGE}");
@@ -102,17 +111,16 @@ fn read_settings(paths: &Paths) -> LinuxSettings {
         .unwrap_or_default()
 }
 
-fn enroll(server: &str, token: &str) -> Result<(), String> {
+fn built_in_server() -> Result<String, String> {
+    if BUILT_IN_SERVER.is_empty() {
+        return Err("this build has no server address: give it before the code".into());
+    }
+    Ok(BUILT_IN_SERVER.to_owned())
+}
+
+fn enroll(server: &str, code: &str) -> Result<(), String> {
     let paths = paths()?;
-    let settings = Settings {
-        server: server.trim_end_matches('/').to_owned(),
-        token: token.trim().to_owned(),
-    };
-    let server = pact_agent::sync::Server::new(&settings, Duration::from_secs(15))?;
-    let answer = server.hello(chrono::Utc::now().timestamp())?;
-    let name = answer
-        .device
-        .ok_or("the server didn't give this device's name")?;
+    let (settings, name) = pact_agent::sync::enroll(server, code)?;
     // Saved now, so night windows meant for other devices never apply here.
     let today = pact_core::Limits::default().day_of(chrono::Local::now().naive_local());
     let (mut state, _) = State::load(&paths.state(), today);
@@ -132,10 +140,11 @@ fn enroll(server: &str, token: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| e.to_string())?;
     println!(
-        "enrolled as {name:?}, saved to {}",
+        "enrolled with {} as {name:?}, saved to {}",
+        all.server.as_ref().map_or("", |s| s.server.as_str()),
         paths.settings().display()
     );
-    println!("restart Pact to use it: systemctl --user restart pact (or run it again)");
+    println!("if Pact is running, it switches within 10 seconds");
     Ok(())
 }
 

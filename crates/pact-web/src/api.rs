@@ -142,6 +142,9 @@ pub struct Device {
     pub last_seen: Option<i64>,
     pub config_version: Option<u64>,
     pub clock_offset: Option<i64>,
+    /// Until when a pairing code made for it can be used.
+    #[serde(default)]
+    pub pairing_until: Option<i64>,
 }
 
 /// Time in one program, on one device and day.
@@ -199,6 +202,35 @@ pub struct Created {
 pub struct NewDevice {
     pub id: i64,
     pub token: String,
+    pub code: String,
+    pub code_expires: i64,
+}
+
+/// A pairing code for an existing device.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Pairing {
+    pub code: String,
+    pub code_expires: i64,
+}
+
+/// `/downloads/downloads.json`, written by CI next to the device programs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Downloads {
+    pub files: Vec<Download>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Download {
+    pub name: String,
+    /// `windows` or `linux`.
+    pub platform: String,
+    pub size: u64,
+}
+
+/// The device programs this server offers. None when it has none: the
+/// address then answers with the dashboard's page, which isn't JSON.
+pub async fn downloads() -> Option<Downloads> {
+    get::<Downloads>("/downloads/downloads.json").await.ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -13,6 +13,9 @@ pub struct ConfigStore {
     key: VerifyingKey,
     path: PathBuf,
     current: Option<(Config, String)>,
+    /// After moving to another server, whose versions count from its own
+    /// start: its first signed rules are taken even if numbered lower.
+    take_any_version: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +31,7 @@ impl ConfigStore {
             key,
             path,
             current: None,
+            take_any_version: false,
         };
         let message = match fs::read_to_string(&store.path) {
             Err(_) => "no rules yet".to_owned(),
@@ -51,11 +55,22 @@ impl ConfigStore {
         self.config().map_or(0, |config| config.version)
     }
 
-    /// Takes `text` if it's validly signed and newer than what's in force.
-    pub fn offer(&mut self, text: &str) -> Result<Offer, String> {
+    /// The next rules from a server are taken whatever their version.
+    pub fn take_any_version_once(&mut self) {
+        self.take_any_version = true;
+    }
+
+    pub fn takes_any_version(&self) -> bool {
+        self.take_any_version
+    }
+
+    /// Takes `text` if it's validly signed and newer than what's in force,
+    /// or, with `from_new_server`, if it's validly signed.
+    pub fn offer(&mut self, text: &str, from_new_server: bool) -> Result<Offer, String> {
         let config = verify_config(&self.key, text).map_err(|e| e.to_string())?;
         let current = self.version();
-        if config.version <= current {
+        let any = from_new_server && self.take_any_version;
+        if config.version <= current && !any {
             return Ok(Offer::NotNewer {
                 offered: config.version,
                 current,
@@ -64,6 +79,9 @@ impl ConfigStore {
         write_atomic(&self.path, text).map_err(|e| format!("could not save the rules: {e}"))?;
         let version = config.version;
         self.current = Some((config, text.to_owned()));
+        if from_new_server {
+            self.take_any_version = false;
+        }
         Ok(Offer::Applied(version))
     }
 

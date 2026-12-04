@@ -397,6 +397,136 @@ async fn device_tokens_are_checked_and_can_be_revoked() {
 }
 
 #[tokio::test]
+async fn pairing_codes_give_a_new_token_once() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let (_, created, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "Gaming PC"})),
+        )
+        .await;
+    let code = created["code"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 9, "{code}");
+    let first_token = format!("device:{}", created["token"].as_str().unwrap());
+
+    // Typed loosely: lower case, without the dash.
+    let typed = code.replace('-', "").to_lowercase();
+    let (status, paired, _) = t
+        .call(
+            "POST",
+            "/api/device/pair",
+            None,
+            Some(json!({"code": typed})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    assert_eq!(paired["device"], "Gaming PC");
+    let token = format!("device:{}", paired["token"].as_str().unwrap());
+    let (status, _, _) = t
+        .call("GET", "/api/device/config", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Pairing replaced the token shown when the device was added.
+    let (status, _, _) = t
+        .call("GET", "/api/device/config", Some(&first_token), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Once only.
+    let (status, _, _) = t
+        .call(
+            "POST",
+            "/api/device/pair",
+            None,
+            Some(json!({"code": code})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A new code for the same device, as for a reinstall.
+    let (_, devices, _) = t.call("GET", "/api/devices", Some(&parent), None).await;
+    assert!(devices[0]["pairing_until"].is_null());
+    let him = t.login("him").await;
+    let (status, _, _) = t
+        .call("POST", "/api/devices/1/pair", Some(&him), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, again, _) = t
+        .call("POST", "/api/devices/1/pair", Some(&parent), None)
+        .await;
+    let (_, devices, _) = t.call("GET", "/api/devices", Some(&parent), None).await;
+    assert!(devices[0]["pairing_until"].is_i64());
+    let (status, paired, _) = t
+        .call(
+            "POST",
+            "/api/device/pair",
+            None,
+            Some(json!({"code": again["code"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paired["device"], "Gaming PC");
+
+    // Revoked devices can't be paired.
+    let (_, again, _) = t
+        .call("POST", "/api/devices/1/pair", Some(&parent), None)
+        .await;
+    t.call("POST", "/api/devices/1/revoke", Some(&parent), None)
+        .await;
+    let (status, _, _) = t
+        .call(
+            "POST",
+            "/api/device/pair",
+            None,
+            Some(json!({"code": again["code"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = t
+        .call("POST", "/api/devices/1/pair", Some(&parent), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn guessing_pairing_codes_is_slowed_down() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let (_, created, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "PC"})),
+        )
+        .await;
+    for _ in 0..10 {
+        let (status, _, _) = t
+            .call(
+                "POST",
+                "/api/device/pair",
+                None,
+                Some(json!({"code": "2222-2222"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    // Even the right code waits now.
+    let (status, body, _) = t
+        .call(
+            "POST",
+            "/api/device/pair",
+            None,
+            Some(json!({"code": created["code"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+#[tokio::test]
 async fn reports_store_usage_and_events_and_flag_problems() {
     let t = Test::new();
     let parent = t.login("parent").await;

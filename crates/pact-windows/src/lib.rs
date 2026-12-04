@@ -21,6 +21,9 @@ pub const SAMPLE_PIPE: &str = r"\\.\pipe\PactSamples";
 /// Set at build time, so replacing a file on the PC can't swap the key.
 const BUILT_IN_KEY: &str = env!("PACT_BUILT_IN_KEY");
 
+/// The server to enroll with when none is typed; may be empty.
+pub const BUILT_IN_SERVER: &str = env!("PACT_BUILT_IN_SERVER");
+
 pub fn public_key() -> Result<VerifyingKey, String> {
     if BUILT_IN_KEY.is_empty() {
         return Err(

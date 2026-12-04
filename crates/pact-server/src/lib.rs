@@ -8,6 +8,7 @@ pub mod error;
 pub mod push;
 pub mod web;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pact_core::signed_key::SigningKey;
@@ -22,6 +23,8 @@ pub struct AppState {
     /// Signs configs. Removal tokens use a different key that stays offline.
     key: SigningKey,
     push: Push,
+    /// When wrong pairing codes were tried recently, to slow down guessing.
+    pair_failures: Mutex<VecDeque<i64>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -42,6 +45,7 @@ impl AppState {
             db: Mutex::new(db),
             key,
             push,
+            pair_failures: Mutex::new(VecDeque::new()),
         }))
     }
 
@@ -59,6 +63,12 @@ impl AppState {
 
     pub fn push(&self) -> &Push {
         &self.push
+    }
+
+    pub fn pair_failures(&self) -> MutexGuard<'_, VecDeque<i64>> {
+        self.pair_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

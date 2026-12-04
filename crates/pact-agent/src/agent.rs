@@ -152,6 +152,22 @@ impl<P: Platform> Agent<P> {
         match Server::new(&settings, sync::DEFAULT_TIMEOUT) {
             Ok(server) => {
                 self.log(&format!("reporting to {}", settings.server));
+                // Each server numbers its rules from 1, so the new one's may
+                // be lower than these: its first signed rules replace them.
+                if let Some(from) = &self.state.rules_from
+                    && from != server.base()
+                    && self.store.config().is_some()
+                {
+                    self.store.take_any_version_once();
+                    let unix = Utc::now().timestamp();
+                    self.event(
+                        unix,
+                        &format!(
+                            "moved from {from}: the rules in force (version {}) give way to this server's",
+                            self.store.version()
+                        ),
+                    );
+                }
                 self.worker = Some(Worker::spawn(server.clone()));
                 self.server = Some(server);
             }
@@ -281,8 +297,15 @@ impl<P: Platform> Agent<P> {
 
     /// Offers a signed config directly, as `apply` does.
     pub fn offer(&mut self, text: &str, unix: i64, source: &str) {
-        match self.store.offer(text) {
+        self.take(text, unix, source, false);
+    }
+
+    fn take(&mut self, text: &str, unix: i64, source: &str, from_server: bool) {
+        match self.store.offer(text, from_server) {
             Ok(Offer::Applied(version)) => {
+                if from_server {
+                    self.state.rules_from = self.server.as_ref().map(|s| s.base().to_owned());
+                }
                 self.event(
                     unix,
                     &format!("rules version {version} applied, from {source}"),
@@ -436,7 +459,12 @@ impl<P: Platform> Agent<P> {
             });
         }
         Job {
-            have: self.store.version(),
+            // After a move, whatever the new server has.
+            have: if self.store.takes_any_version() {
+                0
+            } else {
+                self.store.version()
+            },
             report: Report {
                 device_time: unix,
                 usage,
@@ -470,7 +498,7 @@ impl<P: Platform> Agent<P> {
     fn apply_done(&mut self, done: sync::Done, unix: i64) {
         let mut problem = None;
         match done.config {
-            Ok(Some(text)) => self.offer(&text, unix, "the server"),
+            Ok(Some(text)) => self.take(&text, unix, "the server", true),
             Ok(None) => {}
             Err(error) => problem = Some(error),
         }

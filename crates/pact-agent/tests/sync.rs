@@ -24,7 +24,11 @@ struct Server {
 
 impl Server {
     fn start() -> Server {
-        let key = generate_key().unwrap();
+        Server::start_with(generate_key().unwrap())
+    }
+
+    /// Another server signing with the same key, as after moving the VPS.
+    fn start_with(key: pact_core::signed_key::SigningKey) -> Server {
         let public = key.verifying_key();
         let state = AppState::new(db::open_in_memory().unwrap(), key).unwrap();
         db::add_user(&state.db(), "parent", PASSWORD, Role::Approver).unwrap();
@@ -212,6 +216,75 @@ fn enrolling_while_running_takes_effect_without_a_restart() {
     });
     let log = fs::read_to_string(paths.log()).unwrap();
     assert!(log.contains("reporting to the new server"), "{log}");
+}
+
+#[test]
+fn enrolling_with_a_pairing_code() {
+    let server = Server::start();
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "Paired PC"})));
+    let code = device["code"].as_str().unwrap().to_lowercase();
+
+    let (settings, name) = pact_agent::sync::enroll(&format!("{}/", server.base), &code).unwrap();
+    assert_eq!(name, "Paired PC");
+    assert_eq!(settings.server, server.base);
+    assert_ne!(settings.token, device["token"].as_str().unwrap());
+    let again = pact_agent::sync::enroll(&server.base, &code).unwrap_err();
+    assert!(again.contains("unknown or expired code"), "{again}");
+
+    // A token still works too.
+    let other = server.call("POST", "/api/devices", Some(json!({"name": "Token PC"})));
+    let (_, name) =
+        pact_agent::sync::enroll(&server.base, other["token"].as_str().unwrap()).unwrap();
+    assert_eq!(name, "Token PC");
+}
+
+#[test]
+fn moving_to_another_server_takes_its_rules_even_if_numbered_lower() {
+    let key = generate_key().unwrap();
+    let old = Server::start_with(key.clone());
+    for minutes in [10, 20, 30] {
+        old.call("PUT", "/api/config", Some(rules(minutes)));
+    }
+    let device = old.call("POST", "/api/devices", Some(json!({"name": "PC"})));
+    let paths = Paths::new(temp_dir("move"));
+    fs::write(
+        paths.settings(),
+        json!({"server": old.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = || Options {
+        sync_every: Duration::from_millis(200),
+        settings_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths.clone(), old.public, options());
+    until(&mut agent, "version 3 from the old server", |a| {
+        a.rules_version() == 3
+    });
+
+    let new = Server::start_with(key);
+    new.call("PUT", "/api/config", Some(rules(90)));
+    let device = new.call("POST", "/api/devices", Some(json!({"name": "PC"})));
+    fs::write(
+        paths.settings(),
+        json!({"server": new.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    until(&mut agent, "version 1 from the new server", |a| {
+        a.rules_version() == 1
+    });
+
+    // From then on, only newer ones, as usual; also after a restart.
+    agent.stop("test", true);
+    let mut agent = Agent::start(Fake::default(), paths.clone(), new.public, options());
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(50));
+        agent.tick();
+    }
+    assert_eq!(agent.rules_version(), 1);
+    let log = fs::read_to_string(paths.log()).unwrap();
+    assert!(log.contains("give way to this server's"), "{log}");
+    assert_eq!(log.matches("give way").count(), 1, "{log}");
 }
 
 #[test]

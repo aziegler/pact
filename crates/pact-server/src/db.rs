@@ -108,7 +108,10 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 
 /// Columns added after the first release, for databases that predate them.
 fn migrate(db: &Connection) -> rusqlite::Result<()> {
-    add_column(db, "events", "kind", "TEXT NOT NULL DEFAULT 'info'")
+    add_column(db, "events", "kind", "TEXT NOT NULL DEFAULT 'info'")?;
+    // A pairing code, while one is waiting to be used: its hash, and until when.
+    add_column(db, "devices", "pair_hash", "TEXT")?;
+    add_column(db, "devices", "pair_expires", "INTEGER")
 }
 
 fn add_column(

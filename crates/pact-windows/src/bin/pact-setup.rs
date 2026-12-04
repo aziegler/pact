@@ -17,18 +17,22 @@ mod imp {
     use std::error::Error;
     use std::ffi::OsString;
     use std::fs;
+    use std::io::{BufRead, Write};
     use std::path::Path;
     use std::process::Command;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use pact_agent::State;
-    use pact_agent::sync::{Server, Settings};
+    use pact_agent::sync::Settings;
     use pact_core::verify_removal;
     use pact_windows::{
-        HELPER_EXE, SERVICE_EXE, SERVICE_NAME, data_dir, load_config, paths, program_dir,
-        public_key, removal_token_path, write_atomic,
+        BUILT_IN_SERVER, HELPER_EXE, SERVICE_EXE, SERVICE_NAME, data_dir, load_config, paths,
+        program_dir, public_key, removal_token_path, wide, write_atomic,
     };
+    use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
     use windows_service::service::{
         ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
         ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
@@ -38,14 +42,15 @@ mod imp {
 
     const USAGE: &str = "\
 usage (from a terminal opened as administrator):
-  pact-setup install <server-url> <device-token>   install, and take the rules from the server
-  pact-setup install <config.signed.json>          install with a signed config, without a server
-  pact-setup enroll <server-url> <device-token>    report to a server, or another one
-  pact-setup apply <config.signed.json>            apply a newer signed config
-  pact-setup remove <removal.token>                uninstall with a signed token
-  pact-setup status                                show the current state
+  pact-setup                               asks for the server and code: for a double-click
+  pact-setup install <server-url> <code>   install, and take the rules from the server
+  pact-setup install <config.signed.json>  install with a signed config, without a server
+  pact-setup enroll <server-url> <code>    report to a server, or another one
+  pact-setup apply <config.signed.json>    apply a newer signed config
+  pact-setup remove <removal.token>        uninstall with a signed token
+  pact-setup status                        show the current state
 
-The device token comes from the dashboard's Devices page.";
+<code> is the pairing code from the dashboard's Devices page, or a device token.";
 
     /// Who may do what to the service. SYSTEM has full control. Administrators
     /// can query it and change these permissions (WD), but can't stop or delete
@@ -62,21 +67,28 @@ The device token comes from the dashboard's Devices page.";
 
     const WAIT_FOR_SERVICE: Duration = Duration::from_secs(20);
     const WAIT_FOR_RULES: Duration = Duration::from_secs(30);
-    const SERVER_TIMEOUT: Duration = Duration::from_secs(15);
 
     /// Where an installed PC gets its rules.
     enum Source<'a> {
-        Server(Settings),
+        Server { server: &'a str, code: &'a str },
         File(&'a Path),
     }
 
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.is_empty() {
+            // Started by a double-click: the window closes when this ends.
+            if let Err(error) = interactive() {
+                eprintln!("\nerror: {error}");
+            }
+            pause();
+            return;
+        }
         let result = match args.as_slice() {
-            ["install", server, token] => install(Source::Server(settings(server, token))),
+            ["install", server, code] => install(Source::Server { server, code }),
             ["install", config] => install(Source::File(Path::new(config))),
-            ["enroll", server, token] => enroll(settings(server, token)),
+            ["enroll", server, code] => enroll(server, code),
             ["apply", config] => apply(Path::new(config)),
             ["remove", token] => remove(Path::new(token)),
             ["status"] => status(),
@@ -91,41 +103,88 @@ The device token comes from the dashboard's Devices page.";
         }
     }
 
-    fn settings(server: &str, token: &str) -> Settings {
-        Settings {
-            server: server.trim().trim_end_matches('/').to_owned(),
-            token: token.trim().to_owned(),
+    /// Asks for administrator rights if needed, then for the server and the
+    /// pairing code, and installs, or moves an installed PC to that server.
+    fn interactive() -> Result<(), Box<dyn Error>> {
+        // SAFETY: takes no arguments.
+        if !unsafe { IsUserAnAdmin() }.as_bool() {
+            return run_as_administrator();
+        }
+        println!("Pact setup\n");
+        let installed = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .and_then(|m| m.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS))
+            .is_ok();
+        if installed {
+            println!("Pact is already installed. Enter a code to move it to a server.\n");
+        }
+        let server = if BUILT_IN_SERVER.is_empty() {
+            ask("Server address (https://...): ")?
+        } else {
+            let typed = ask(&format!("Server address [{BUILT_IN_SERVER}]: "))?;
+            if typed.is_empty() {
+                BUILT_IN_SERVER.to_owned()
+            } else {
+                typed
+            }
+        };
+        let code = ask("Pairing code, from the dashboard's Devices page: ")?;
+        println!();
+        if installed {
+            enroll(&server, &code)
+        } else {
+            install(Source::Server {
+                server: &server,
+                code: &code,
+            })
         }
     }
 
-    /// Checks the token with the server, and returns this PC's name there.
-    fn check_with_server(settings: &Settings) -> Result<String, Box<dyn Error>> {
-        let server = Server::new(settings, SERVER_TIMEOUT)?;
-        let answer = server.hello(chrono::Utc::now().timestamp())?;
-        Ok(answer
-            .device
-            .ok_or("the server didn't give this device's name")?)
+    fn ask(question: &str) -> Result<String, Box<dyn Error>> {
+        print!("{question}");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        Ok(answer.trim().to_owned())
+    }
+
+    fn pause() {
+        print!("\nPress Enter to close.");
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().lock().read_line(&mut String::new());
+    }
+
+    /// Starts this program again with Windows' administrator prompt, in its
+    /// own window.
+    fn run_as_administrator() -> Result<(), Box<dyn Error>> {
+        let exe = wide(&std::env::current_exe()?.to_string_lossy());
+        // SAFETY: the strings are NUL-terminated and outlive the call.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("runas"),
+                PCWSTR(exe.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        // Values above 32 mean it started.
+        if result.0 as usize > 32 {
+            // The new window takes over; this one has nothing more to say.
+            std::process::exit(0);
+        }
+        Err(
+            "Pact setup needs administrator rights: accept Windows' prompt, or \
+             right-click it and choose Run as administrator"
+                .into(),
+        )
     }
 
     fn install(source: Source) -> Result<(), Box<dyn Error>> {
-        // Check everything that can fail before changing the machine.
+        // Check everything that can fail before changing the machine. The
+        // pairing code is used up here, so nothing after can fail for
+        // lack of rights.
         public_key()?;
-        let (config_text, name) = match &source {
-            Source::File(path) => {
-                load_config(path)?;
-                (Some(fs::read_to_string(path)?), None)
-            }
-            Source::Server(settings) => (None, Some(check_with_server(settings)?)),
-        };
-        let here = std::env::current_exe()?
-            .parent()
-            .ok_or("could not find the folder of pact-setup")?
-            .to_path_buf();
-        for exe in [SERVICE_EXE, HELPER_EXE] {
-            if !here.join(exe).exists() {
-                return Err(format!("{exe} must be next to pact-setup").into());
-            }
-        }
         let manager = ServiceManager::local_computer(
             None::<&str>,
             ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -139,6 +198,24 @@ The device token comes from the dashboard's Devices page.";
                 "Pact is already installed: use `enroll` to change its server, or `status`".into(),
             );
         }
+        let here = std::env::current_exe()?
+            .parent()
+            .ok_or("could not find the folder of pact-setup")?
+            .to_path_buf();
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            if !here.join(exe).exists() {
+                return Err(format!("{exe} must be next to pact-setup").into());
+            }
+        }
+        let (config_text, enrolled) = match &source {
+            Source::File(path) => {
+                load_config(path)?;
+                (Some(fs::read_to_string(path)?), None)
+            }
+            Source::Server { server, code } => {
+                (None, Some(pact_agent::sync::enroll(server, code)?))
+            }
+        };
 
         let programs = program_dir();
         fs::create_dir_all(&programs)?;
@@ -152,7 +229,7 @@ The device token comes from the dashboard's Devices page.";
         if let Some(text) = &config_text {
             write_atomic(&paths.active_config(), text)?;
         }
-        if let (Source::Server(settings), Some(name)) = (&source, &name) {
+        if let Some((settings, name)) = &enrolled {
             write_settings(settings)?;
             // Saved now, so night windows meant for other devices never apply.
             let today = pact_core::Limits::default().day_of(chrono::Local::now().naive_local());
@@ -191,9 +268,9 @@ The device token comes from the dashboard's Devices page.";
         // Last, because it takes away the rights used above.
         run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL])?;
 
-        match name {
+        match enrolled {
             None => println!("Pact is installed and running, without a server."),
-            Some(name) => {
+            Some((_, name)) => {
                 println!("Pact is installed and running, as {name:?} on the server.");
                 wait_for_rules();
             }
@@ -222,11 +299,11 @@ The device token comes from the dashboard's Devices page.";
     }
 
     /// Changes the server or token. The service notices within seconds.
-    fn enroll(settings: Settings) -> Result<(), Box<dyn Error>> {
-        let name = check_with_server(&settings)?;
+    fn enroll(server: &str, code: &str) -> Result<(), Box<dyn Error>> {
         if !paths().dir.exists() {
             return Err("Pact isn't installed: use `install` instead".into());
         }
+        let (settings, name) = pact_agent::sync::enroll(server, code)?;
         write_settings(&settings)?;
         println!(
             "Pact now reports to {} as {name:?}. It switches within 10 seconds.",

@@ -2,8 +2,10 @@
 # server and dashboard to the VPS when main changes.
 #
 # Repository settings it uses (Settings → Secrets and variables → Actions):
-#   variable PACT_PUBLIC_KEY     built into the Windows and Linux programs
-#   variable DEPLOY_HOST         the VPS's name; no deploy while it's unset
+#   variable PACT_PUBLIC_KEY     built into the Windows and Linux programs,
+#                                which are then offered on the dashboard
+#   variable DEPLOY_HOST         the VPS's name; no deploy while it's unset.
+#                                Also built into the programs as their server
 #   variable DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan <host>`
 #   secret   DEPLOY_SSH_KEY      private key of the VPS's deploy user
 name: CI
@@ -41,6 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       PACT_PUBLIC_KEY: ${{ vars.PACT_PUBLIC_KEY }}
+      PACT_SERVER: ${{ vars.DEPLOY_HOST && format('https://{0}', vars.DEPLOY_HOST) || '' }}
       PACT_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
@@ -64,18 +67,6 @@ jobs:
         run: cargo build --release --locked -p pact-server --target x86_64-unknown-linux-musl
       - name: Dashboard
         run: dx build --release --platform web -p pact-web
-      - name: Package the server
-        run: |
-          mkdir -p out/server
-          cp target/x86_64-unknown-linux-musl/release/pact-server out/server/
-          cp -r target/dx/pact-web/release/web/public out/server/web
-          tar -czf out/pact-server.tar.gz -C out/server .
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pact-server
-          path: out/pact-server.tar.gz
-          retention-days: 30
-
       - name: Device programs
         if: env.PACT_PUBLIC_KEY != ''
         run: |
@@ -89,6 +80,27 @@ jobs:
         with:
           name: pact-devices
           path: out/devices
+          retention-days: 30
+
+      - name: Package the server, with the device programs to download
+        run: |
+          mkdir -p out/server
+          cp target/x86_64-unknown-linux-musl/release/pact-server out/server/
+          cp -r target/dx/pact-web/release/web/public out/server/web
+          if [[ -d out/devices ]]; then
+            downloads=out/server/web/downloads
+            mkdir -p "$downloads"
+            (cd out/devices && zip -q -j "$OLDPWD/$downloads/pact-windows.zip" pact-setup.exe pact-service.exe pact-helper.exe)
+            cp out/devices/pact-linux "$downloads/"
+            printf '{"files":[{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}]}\n' \
+              "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")" \
+              > "$downloads/downloads.json"
+          fi
+          tar -czf out/pact-server.tar.gz -C out/server .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pact-server
+          path: out/pact-server.tar.gz
           retention-days: 30
 
   deploy:

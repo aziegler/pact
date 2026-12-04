@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod event;
+pub mod pairing;
 pub mod sample;
 pub mod schedule;
 #[cfg(feature = "signing")]

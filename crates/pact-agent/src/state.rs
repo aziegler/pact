@@ -54,6 +54,9 @@ pub struct State {
     /// being killed or losing power.
     #[serde(default)]
     pub clean_stop: bool,
+    /// The server the rules in force came from, to notice a move to another.
+    #[serde(default)]
+    pub rules_from: Option<String>,
 }
 
 impl State {
@@ -68,6 +71,7 @@ impl State {
             next_seq: 0,
             device_name: None,
             clean_stop: false,
+            rules_from: None,
         }
     }
 
