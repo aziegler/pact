@@ -1114,3 +1114,69 @@ async fn browsers_that_unsubscribed_are_forgotten() {
     }
     panic!("the subscription is still there");
 }
+
+impl Test {
+    /// A login as if forwarded by the reverse proxy for `address`.
+    async fn login_from(&self, address: &str, name: &str, password: &str) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/login")
+            .header("x-forwarded-for", address)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"name": name, "password": password}).to_string(),
+            ))
+            .unwrap();
+        let response = router(self.state.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+}
+
+#[tokio::test]
+async fn guessing_passwords_is_slowed_down_and_reported() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let phone = Browser::new(7);
+    t.subscribe(&parent, &phone).await;
+
+    for _ in 0..5 {
+        let (status, _) = t.login_from("203.0.113.9", "him", "not his password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // Now even the right password waits, from that address.
+    let (status, body) = t.login_from("203.0.113.9", "him", PASSWORD).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"],
+        "Too many wrong passwords: try again in 15 minutes."
+    );
+    // Not from elsewhere, and not for other accounts.
+    let (status, _) = t.login_from("198.51.100.4", "him", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = t.login_from("203.0.113.9", "parent", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let sent = t.sent(1).await;
+    let message = phone.read(&sent[0]);
+    assert_eq!(message["title"], "Wrong passwords for him");
+}
+
+#[tokio::test]
+async fn guessing_names_that_dont_exist_reports_nothing() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let phone = Browser::new(8);
+    t.subscribe(&parent, &phone).await;
+    for _ in 0..5 {
+        t.login_from("203.0.113.9", "nobody", "whatever it is")
+            .await;
+    }
+    let (status, _) = t.login_from("203.0.113.9", "nobody", "whatever").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    t.no_more_than(0).await;
+}

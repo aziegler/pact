@@ -57,6 +57,22 @@ pub fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Checks a password against a stored hash. Without one (an unknown name),
+/// checks against a made-up hash, so both take as long and the timing doesn't
+/// say which names exist.
+pub fn verify_password_or_waste_time(password: &str, hash: Option<&str>) -> bool {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match hash {
+        Some(hash) => verify_password(password, hash),
+        None => {
+            let dummy = DUMMY
+                .get_or_init(|| hash_password("not anyone's password at all").unwrap_or_default());
+            verify_password(password, dummy);
+            false
+        }
+    }
+}
+
 pub fn verify_password(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|parsed| {
         Argon2::default()

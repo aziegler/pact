@@ -15,11 +15,12 @@ use serde_json::{Value, json};
 
 use crate::auth::{
     Approver, Device, MIN_PASSWORD, Role, SESSION_COOKIE, SESSION_DAYS, hash_password, new_token,
-    token_hash, verify_password,
+    token_hash, verify_password, verify_password_or_waste_time,
 };
 use crate::db::{self, User};
 use crate::error::{ApiError, ApiResult};
 use crate::push::{self, Audience, Message, Topic};
+use crate::throttle::ClientAddress;
 use crate::{Shared, now};
 
 /// A device's clock this far from the server's is reported as an event.
@@ -66,19 +67,46 @@ struct Login {
     password: String,
 }
 
-async fn login(State(state): State<Shared>, Json(body): Json<Login>) -> ApiResult<Response> {
-    let db = state.db();
-    let found: Option<(i64, String)> = db
+async fn login(
+    State(state): State<Shared>,
+    ClientAddress(address): ClientAddress,
+    Json(body): Json<Login>,
+) -> ApiResult<Response> {
+    let at = now();
+    // Before looking at the password, so a blocked guesser learns nothing.
+    if let Err(wait) = state.logins().check(&address, &body.name, at) {
+        let minutes = (wait + 59) / 60;
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many wrong passwords: try again in {minutes} {unit}."
+        )));
+    }
+    let found: Option<(i64, String)> = state
+        .db()
         .query_row(
             "SELECT id, password_hash FROM users WHERE name = ?1",
             [&body.name],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    let right = verify_password_or_waste_time(
+        &body.password,
+        found.as_ref().map(|(_, hash)| hash.as_str()),
+    );
     // The same answer whether the name or the password is wrong.
-    let Some((id, _)) = found.filter(|(_, hash)| verify_password(&body.password, hash)) else {
+    let Some((id, _)) = found.filter(|_| right) else {
+        let reached = state.logins().failed(&address, &body.name, at);
+        if reached {
+            eprintln!(
+                "login: too many wrong passwords for {:?}, last from {address}",
+                body.name
+            );
+            warn_about_guessing(&state, &body.name);
+        }
         return Err(ApiError::Unauthenticated);
     };
+    state.logins().succeeded(&address, &body.name);
+    let db = state.db();
     let (token, token_hash) = new_token()?;
     let max_age = SESSION_DAYS * 24 * 3600;
     db.execute(
@@ -91,6 +119,37 @@ async fn login(State(state): State<Shared>, Json(body): Json<Login>) -> ApiResul
         "{SESSION_COOKIE}={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={max_age}"
     );
     Ok(([(SET_COOKIE, cookie)], Json(user)).into_response())
+}
+
+/// Tells approvers someone keeps getting an account's password wrong, if the
+/// account exists.
+fn warn_about_guessing(state: &Shared, name: &str) {
+    let exists = state
+        .db()
+        .query_row("SELECT 1 FROM users WHERE name = ?1", [name], |_| Ok(()))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if !exists {
+        return;
+    }
+    // Ids start at 1, so nobody is left out.
+    let audience = Audience::Approvers { except: 0 };
+    let Ok(targets) = push::targets(&state.db(), Topic::Problems, audience) else {
+        return;
+    };
+    push::send(
+        state,
+        targets,
+        Message {
+            title: format!("Wrong passwords for {name}"),
+            body: "Several wrong passwords in a row: logins for this account are slowed down for a while."
+                .into(),
+            url: "/".into(),
+            tag: format!("login-{name}"),
+        },
+    );
 }
 
 async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {

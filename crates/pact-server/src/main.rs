@@ -56,6 +56,8 @@ fn serve(
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         println!("listening on {listen}");
+        // With each connection's address, for slowing down password guessing.
+        let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

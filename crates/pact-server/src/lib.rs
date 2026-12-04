@@ -6,6 +6,7 @@ pub mod auth;
 pub mod db;
 pub mod error;
 pub mod push;
+pub mod throttle;
 pub mod web;
 
 use std::collections::VecDeque;
@@ -15,6 +16,7 @@ use pact_core::signed_key::SigningKey;
 use rusqlite::Connection;
 
 use crate::push::Push;
+use crate::throttle::LoginThrottle;
 
 pub use api::router;
 
@@ -25,6 +27,7 @@ pub struct AppState {
     push: Push,
     /// When wrong pairing codes were tried recently, to slow down guessing.
     pair_failures: Mutex<VecDeque<i64>>,
+    logins: Mutex<LoginThrottle>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -46,6 +49,7 @@ impl AppState {
             key,
             push,
             pair_failures: Mutex::new(VecDeque::new()),
+            logins: Mutex::new(LoginThrottle::default()),
         }))
     }
 
@@ -63,6 +67,12 @@ impl AppState {
 
     pub fn push(&self) -> &Push {
         &self.push
+    }
+
+    pub fn logins(&self) -> MutexGuard<'_, LoginThrottle> {
+        self.logins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn pair_failures(&self) -> MutexGuard<'_, VecDeque<i64>> {

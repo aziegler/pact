@@ -229,7 +229,7 @@ The API, all under `/api`:
 
 | Endpoint | Who | Does |
 |---|---|---|
-| `POST login`, `POST logout`, `GET me`, `POST me/password` | anyone / logged in | Sessions |
+| `POST login`, `POST logout`, `GET me`, `POST me/password` | anyone / logged in | Sessions. Wrong passwords are limited (see below) |
 | `GET users`, `POST users` | approver | Accounts |
 | `GET config`, `PUT config` | logged in / approver | Current rules; saving signs a new version |
 | `GET configs` | logged in | Every version, who made it, and from which request |
@@ -241,6 +241,14 @@ The API, all under `/api`:
 | `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
 | `POST device/pair` | anyone with a code | Trades a pairing code for a new device token, once; at most 10 wrong codes a minute in all |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
+
+**Password guessing** is slowed down. Past 5 wrong passwords in 15 minutes
+from one address for one account, 20 in an hour for one account from
+anywhere, or 50 in an hour from one address, logins there are refused until
+the window passes, even with the right password. Approvers get a "device
+problems" notification when an account hits its limit. The counts live in
+memory, so a restart clears them. Behind Caddy, the address is the one Caddy
+forwards; Caddy ignores the header when a client sends it.
 
 The server keeps the highest usage it has seen for each day, and records a
 problem when a device reports less (its count was reset) or when its clock is
