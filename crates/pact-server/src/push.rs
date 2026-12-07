@@ -171,6 +171,11 @@ impl Push {
             http::header::AUTHORIZATION,
             vapid.parse().map_err(|_| "bad VAPID header")?,
         );
+        // Without it, Android may hold messages back while the phone is
+        // idle, sometimes for hours.
+        request
+            .headers_mut()
+            .insert("urgency", http::HeaderValue::from_static("high"));
         Ok(request)
     }
 
@@ -285,12 +290,14 @@ pub fn send(state: &Shared, targets: Vec<Target>, message: Message) {
                     db.execute("DELETE FROM push_subscriptions WHERE id = ?1", [target.id])
                         .map(|_| ())
                 }
-                Ok(status) if (200..300).contains(&status) => db
-                    .execute(
+                Ok(status) if (200..300).contains(&status) => {
+                    eprintln!("push: sent to subscription {} ({status})", target.id);
+                    db.execute(
                         "UPDATE push_subscriptions SET last_error = NULL WHERE id = ?1",
                         [target.id],
                     )
-                    .map(|_| ()),
+                    .map(|_| ())
+                }
                 Ok(status) => {
                     let error = format!("push service answered {status}");
                     eprintln!("push: subscription {}: {error}", target.id);
