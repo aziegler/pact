@@ -26,6 +26,11 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
         .ok()
         .and_then(|text| serde_json::from_str::<State>(&text).ok());
     let device = state.as_ref().and_then(|s| s.device_name.clone());
+    // The build that's running, as it last said: `status` may come from
+    // another program, such as pact-setup.
+    if let Some(program) = state.as_ref().and_then(|s| s.program.as_deref()) {
+        line(format!("program: {}", short_commit(program)));
+    }
 
     match &config {
         Some(config) => line(format!("rules: version {}", config.version)),
@@ -70,7 +75,7 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
         state.unsent_days.len()
     ));
     line(format!("usage on {}:", state.ledger.day));
-    let groups = config.map(|c| c.limits.groups).unwrap_or_default();
+    let groups = config.map(|c| c.limits.budgets()).unwrap_or_default();
     for group in &groups {
         let used = state.ledger.used(&group.name);
         let others = used - state.ledger.own(&group.name);
@@ -119,4 +124,9 @@ fn local(unix: i64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+/// The first 7 characters of a commit, as GitHub shows them.
+pub(crate) fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }

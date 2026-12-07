@@ -54,7 +54,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
         let range = format!("from={today}&to={today}&user={user}");
         let usage = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
         let extra = api::get::<Vec<Extension>>(&format!("/api/extensions?{range}")).await?;
-        // Members give themselves time from a weekly allowance.
+        // Members give themselves time from a daily allowance.
         let allowance = if approver || !mine {
             None
         } else {
@@ -109,9 +109,9 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                     }
                 }
             }
-            if let Some(a) = &allowance && a.weekly_minutes > 0 {
+            if let Some(a) = &allowance && a.daily_minutes > 0 {
                 p { class: "muted small",
-                    "More time you can take this week: {a.left_minutes} of {a.weekly_minutes} min."
+                    "More time you can take today: {a.left_minutes} of {a.daily_minutes} min."
                 }
             }
             if !extensions.is_empty() {
@@ -129,7 +129,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
 }
 
 /// Buttons giving more time today, with an optional note. `left` is what a
-/// member may still take this week; approvers have no limit.
+/// member may still take today; approvers have no limit.
 #[component]
 fn MoreTime(
     user: i64,
@@ -220,7 +220,7 @@ fn totals(rows: &[UsageRow]) -> BTreeMap<String, u64> {
 /// Configured groups first, in their order, then anything else that was used.
 fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u64, Option<u32>)> {
     let mut items: Vec<_> = limits
-        .groups
+        .budgets()
         .iter()
         .map(|g| {
             (
@@ -231,7 +231,7 @@ fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u6
         })
         .collect();
     for (name, &seconds) in used {
-        if !limits.groups.iter().any(|g| &g.name == name) {
+        if !limits.budgets().iter().any(|g| &g.name == name) {
             items.push((name.clone(), seconds, None));
         }
     }
@@ -286,7 +286,7 @@ fn ProgramsToday(config: Option<ConfigView>) -> Element {
             ProgramList {
                 title: "Programs today",
                 rows: rows.clone(),
-                groups: limits.groups.clone(),
+                limits: limits.clone(),
                 per_day: false,
             }
         },

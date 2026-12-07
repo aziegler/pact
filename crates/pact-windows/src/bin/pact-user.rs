@@ -21,7 +21,7 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use pact_agent::{Agent, Options, Platform, Process, Sample};
+    use pact_agent::{Agent, Link, Options, Platform, Process, Sample};
     use pact_windows::{log_to, processes, public_key, session, user};
     use windows::Win32::Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
@@ -66,6 +66,10 @@ mod imp {
             session::show(text);
         }
 
+        fn notify_with_link(&mut self, text: &str, link: &Link) {
+            session::show_with_link(text, Some((link.label.clone(), link.url.clone())));
+        }
+
         fn lock(&mut self) {
             if let Err(error) = session::lock() {
                 log(&format!("lock failed: {error}"));
@@ -102,6 +106,7 @@ mod imp {
                 let started = Instant::now();
                 agent.tick();
                 let stop = fs::read(user::stop_request()).is_ok();
+                let update = fs::read(user::update_request()).is_ok();
                 match ENDING.load(Ordering::SeqCst) {
                     SESSION_ENDING => {
                         agent.stop("Windows is logging out or shutting down", true);
@@ -110,6 +115,11 @@ mod imp {
                     }
                     CLOSED => {
                         agent.stop("closed (End task or similar)", false);
+                        std::process::exit(0);
+                    }
+                    _ if update => {
+                        agent.stop("updating to a new version", true);
+                        let _ = fs::remove_file(user::update_request());
                         std::process::exit(0);
                     }
                     _ if stop => {

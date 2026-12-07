@@ -4,8 +4,8 @@
 
 use std::ffi::c_void;
 
-use pact_agent::{Platform, Process, Sample};
-use pact_windows::{processes, wide};
+use pact_agent::{Link, Platform, Process, Sample};
+use pact_windows::{post_notice, processes, wide};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSSendMessageW,
@@ -41,12 +41,34 @@ impl Platform for Windows {
         processes::terminate(process.pid)
     }
 
+    /// Through the helpers' banner, which stays above full-screen windows;
+    /// straight from the service when no helper is running.
     fn notify(&mut self, text: &str) {
-        show(&active_sessions(), text);
+        self.show(text, None);
+    }
+
+    fn notify_with_link(&mut self, text: &str, link: &Link) {
+        self.show(text, Some((link.label.clone(), link.url.clone())));
     }
 
     /// The helper in each session locks it.
     fn lock(&mut self) {}
+}
+
+impl Windows {
+    /// The helpers' banner, or the service's own message box.
+    fn show(&mut self, text: &str, link: Option<(String, String)>) {
+        if !fresh(&self.samples).is_empty() {
+            match post_notice(text, link) {
+                Ok(()) => return,
+                Err(error) => log(&format!(
+                    "could not leave a message for the helpers: {error}"
+                )),
+            }
+        }
+        // Without a helper there's nowhere for a button.
+        show(&active_sessions(), text);
+    }
 }
 
 /// The sessions someone is logged in to and using.
@@ -72,8 +94,9 @@ pub fn active_sessions() -> Vec<u32> {
     }
 }
 
-/// Shows a message in every logged-in session without waiting for an answer.
-/// It comes from the service, so it appears even if the helper isn't running.
+/// Shows a message box in every logged-in session without waiting for an
+/// answer. Only used when no helper is running: it can open behind a
+/// full-screen window.
 fn show(sessions: &[u32], text: &str) {
     let title = wide("Pact");
     let message = wide(text);

@@ -10,6 +10,13 @@ pub struct Process {
     pub exe: String,
 }
 
+/// A button on a message, opening a page of the dashboard in the browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub label: String,
+    pub url: String,
+}
+
 pub trait Platform {
     /// What's in front in each session someone is using, and how long they've
     /// been idle there.
@@ -23,6 +30,13 @@ pub trait Platform {
 
     /// Shows a message to whoever is using the device, without waiting.
     fn notify(&mut self, text: &str);
+
+    /// A message with a button that opens a page, such as "More time…".
+    /// Platforms without buttons show only the text.
+    fn notify_with_link(&mut self, text: &str, link: &Link) {
+        let _ = link;
+        self.notify(text);
+    }
 
     /// Locks every session. Called again every `relock_seconds` during night
     /// mode, so it should do nothing if the screen is still locked.

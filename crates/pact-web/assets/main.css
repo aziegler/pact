@@ -237,6 +237,8 @@ ul.plain, ul.events, ul.changes { list-style: none; margin: 0; padding: 0; }
 .device { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: center; padding: 0.4rem 0; }
 .device-row { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; align-items: center; border-bottom: 1px solid var(--line); padding: 0.25rem 0; }
 .device-row:last-child { border-bottom: none; }
+.update-steps { flex-basis: 100%; background: var(--warn-soft); border-radius: 6px; padding: 0.5rem 0.75rem; }
+.update-steps p, .update-steps ol { margin: 0.25rem 0; }
 .confirm { display: inline-flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
 
 ul.events li {
@@ -284,3 +286,23 @@ label.check { flex-direction: row; align-items: center; gap: 0.4rem; color: var(
 .token li { margin: 0.3rem 0; }
 .token h3 { margin: 1rem 0 0.25rem; font-size: 1rem; }
 .token details { margin-top: 1rem; }
+
+/* Confirmations */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgb(0 0 0 / 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 10;
+}
+.modal { max-width: 26rem; width: 100%; margin: 0; }
+.modal .buttons { display: flex; gap: 0.5rem; margin-top: 0.75rem; }
+button.primary.danger { background: var(--warn); border-color: var(--warn); color: #fff; }
+
+/* Programs by group */
+.program-group h3 { margin: 1rem 0 0.25rem; }
+.add-to-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.2rem; }
+.add-to-group button { padding: 0.15rem 0.6rem; }

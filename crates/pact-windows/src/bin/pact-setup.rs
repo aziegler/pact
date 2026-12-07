@@ -18,7 +18,7 @@ mod imp {
     use std::ffi::OsString;
     use std::fs;
     use std::io::{BufRead, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -28,8 +28,9 @@ mod imp {
     use pact_agent::sync::Settings;
     use pact_core::verify_removal;
     use pact_windows::{
-        BUILT_IN_SERVER, HELPER_EXE, SERVICE_EXE, SERVICE_NAME, load_config, paths, program_dir,
-        public_key, removal_token_path, user, wide, write_atomic,
+        BUILT_IN_SERVER, HELPER_EXE, SERVICE_EXE, SERVICE_NAME, UPDATE_FAILED, UPDATE_READY,
+        load_config, paths, program_dir, public_key, removal_token_path, update_dir, user, wide,
+        write_atomic,
     };
     use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -47,6 +48,7 @@ usage (from a terminal opened as administrator):
   pact-setup install <server-url> <code>   install, and take the rules from the server
   pact-setup install <config.signed.json>  install with a signed config, without a server
   pact-setup enroll <server-url> <code>    report to a server, or another one
+  pact-setup update                        update to the programs next to pact-setup
   pact-setup apply <config.signed.json>    apply a newer signed config
   pact-setup remove <removal.token>        uninstall with a signed token
   pact-setup status                        show the current state
@@ -55,6 +57,7 @@ Without administrator rights, for this Windows account only (easy to stop,
 but stopping shows on the dashboard):
   pact-setup install --user <server-url> <code>
   pact-setup enroll --user <server-url> <code>
+  pact-setup update --user
   pact-setup uninstall --user
 
 <code> is the pairing code from the dashboard's Devices page, or a device token.";
@@ -96,6 +99,8 @@ but stopping shows on the dashboard):
             ["install", "--user", server, code] => install_user(server, code),
             ["enroll", "--user", server, code] => enroll_user(server, code),
             ["uninstall", "--user"] => uninstall_user(),
+            ["update", "--user"] => update_user(),
+            ["update"] => update(),
             ["install", server, code] => install(Source::Server { server, code }),
             ["install", config] => install(Source::File(Path::new(config))),
             ["enroll", server, code] => enroll(server, code),
@@ -122,6 +127,12 @@ but stopping shows on the dashboard):
         if !admin {
             println!("Pact setup\n");
             if user::installed() {
+                if differs(&[user::USER_EXE], &user::program_dir())?
+                    && ask_yes("This folder has another version of Pact. Update to it? [Y/n] ")?
+                {
+                    println!();
+                    return update_user();
+                }
                 println!(
                     "Pact is installed for this Windows account. Enter a code to move it to a server.\n"
                 );
@@ -150,6 +161,13 @@ but stopping shows on the dashboard):
             return install_user(&server, &code);
         }
         println!("Pact setup\n");
+        if installed
+            && differs(&[SERVICE_EXE, HELPER_EXE], &program_dir())?
+            && ask_yes("This folder has another version of Pact. Update to it? [Y/n] ")?
+        {
+            println!();
+            return update();
+        }
         if installed {
             println!("Pact is already installed. Enter a code to move it to a server.\n");
         }
@@ -184,6 +202,123 @@ but stopping shows on the dashboard):
         };
         let code = ask("Pairing code, from the dashboard's Devices page: ")?;
         Ok((server, code))
+    }
+
+    /// Yes unless the answer starts with n.
+    fn ask_yes(question: &str) -> Result<bool, Box<dyn Error>> {
+        Ok(!ask(question)?.to_lowercase().starts_with('n'))
+    }
+
+    /// The folder pact-setup runs from, where the programs to install are.
+    fn here() -> Result<PathBuf, Box<dyn Error>> {
+        Ok(std::env::current_exe()?
+            .parent()
+            .ok_or("could not find the folder of pact-setup")?
+            .to_path_buf())
+    }
+
+    /// Whether any of `programs` next to pact-setup isn't the same file as
+    /// the installed one in `installed`.
+    fn differs(programs: &[&str], installed: &Path) -> Result<bool, Box<dyn Error>> {
+        let here = here()?;
+        Ok(programs.iter().any(|exe| match fs::read(here.join(exe)) {
+            Ok(new) => fs::read(installed.join(exe)).map_or(true, |old| old != new),
+            // Nothing to update to.
+            Err(_) => false,
+        }))
+    }
+
+    /// Hands the programs next to pact-setup to the service, which stops
+    /// normally, swaps them in and is started again by Windows. The service
+    /// can't be stopped from outside, so it does this itself. Settings,
+    /// rules and usage stay.
+    fn update() -> Result<(), Box<dyn Error>> {
+        if !machine_installed() {
+            return Err("Pact isn't installed for the whole PC: use `install`".into());
+        }
+        let here = here()?;
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            if !here.join(exe).exists() {
+                return Err(format!("{exe} must be next to pact-setup").into());
+            }
+        }
+        if !differs(&[SERVICE_EXE, HELPER_EXE], &program_dir())? {
+            println!("Pact already runs these programs.");
+            return Ok(());
+        }
+        let update = update_dir();
+        let _ = fs::remove_dir_all(&update);
+        fs::create_dir_all(&update)?;
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            fs::copy(here.join(exe), update.join(exe))?;
+        }
+        // Last: the service acts on this.
+        fs::write(update.join(UPDATE_READY), "")?;
+        println!("Updating: Pact stops, swaps in the new programs and starts again…");
+        let deadline = Instant::now() + WAIT_FOR_SERVICE;
+        while update.exists() && Instant::now() < deadline {
+            if let Ok(reason) = fs::read_to_string(update.join(UPDATE_FAILED)) {
+                let _ = fs::remove_dir_all(&update);
+                return Err(format!("the update failed, Pact keeps its version: {reason}").into());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        if update.exists() {
+            let _ = fs::remove_dir_all(&update);
+            return Err(
+                "Pact didn't take the update: is the service running? See `pact-setup status`"
+                    .into(),
+            );
+        }
+        // Windows starts it again 5 seconds after it ends.
+        thread::sleep(Duration::from_secs(7));
+        println!("Pact is updated and running again.");
+        Ok(())
+    }
+
+    /// Stops the account's program normally, replaces it and starts it again.
+    fn update_user() -> Result<(), Box<dyn Error>> {
+        if !user::installed() {
+            return Err("Pact isn't installed for this account: use `install --user`".into());
+        }
+        let here = here()?;
+        let new = here.join(user::USER_EXE);
+        if !new.exists() {
+            return Err(format!("{} must be next to pact-setup", user::USER_EXE).into());
+        }
+        if !differs(&[user::USER_EXE], &user::program_dir())? {
+            println!("Pact already runs this program.");
+            return Ok(());
+        }
+        let request = user::update_request();
+        fs::write(&request, "update")?;
+        let deadline = Instant::now() + WAIT_FOR_SERVICE;
+        while request.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+        }
+        // It wasn't running, or didn't answer in time.
+        let _ = fs::remove_file(&request);
+        let exe = user::program_dir().join(user::USER_EXE);
+        // The program may take a moment to let go of its file.
+        let mut copied = fs::copy(&new, &exe);
+        for _ in 0..10 {
+            if copied.is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            copied = fs::copy(&new, &exe);
+        }
+        copied.map_err(|e| {
+            // Programs from before updates existed don't answer the request.
+            format!(
+                "could not replace {}: {e}. If Pact is still running, end pact-user.exe \
+                 in Task Manager's Details tab and try again",
+                exe.display()
+            )
+        })?;
+        Command::new(&exe).spawn()?;
+        println!("Pact is updated and running again for this account.");
+        Ok(())
     }
 
     fn ask(question: &str) -> Result<String, Box<dyn Error>> {

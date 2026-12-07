@@ -99,6 +99,8 @@ fn label(key: &str) -> String {
         "grace_minutes" => "grace (min)",
         "day_starts" => "day starts",
         "idle_minutes" => "idle after (min)",
+        "others" => "Other programs",
+        "allowed" => "never counted",
         other => other,
     }
     .to_owned()

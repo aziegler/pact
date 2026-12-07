@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 use pact_core::signed_key::SigningKey;
 use pact_core::{Config, EventKind, Rules, sign_config};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -255,6 +255,39 @@ fn apply_rules(
     by: i64,
     request: Option<i64>,
 ) -> ApiResult<u64> {
+    // Removing a group lifts its limit: say so in the events.
+    let before = match db::latest_config(db, owner)? {
+        Some((_, text, _)) => Some(parse_config(&text)?),
+        None => None,
+    };
+    let removed: Vec<String> = before
+        .iter()
+        .flat_map(|c| c.limits.groups.iter())
+        .filter(|old| !rules.limits.groups.iter().any(|g| g.name == old.name))
+        .map(|g| g.name.clone())
+        .collect();
+    if !removed.is_empty() {
+        let name = |id: i64| -> rusqlite::Result<String> {
+            db.query_row("SELECT name FROM users WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+        };
+        let (who, whose) = (name(by)?, name(owner)?);
+        let after = if rules.limits.others.is_some() {
+            "its programs now count as other programs"
+        } else {
+            "its programs are no longer limited"
+        };
+        for group in removed {
+            db::add_event(
+                db,
+                None,
+                now(),
+                EventKind::Info,
+                &format!("{who} removed the group {group} from {whose}'s rules: {after}"),
+            )?;
+        }
+    }
     let version = db::highest_version(db)? + 1;
     let config = rules.into_config(version);
     let signed = sign_config(key, &config)?;
@@ -712,7 +745,8 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
     let db = state.db();
     let mut statement = db.prepare(
         "SELECT d.id, d.name, d.revoked, d.created_at, d.last_seen, d.config_version,
-                d.clock_offset, d.pair_expires, d.user_id, u.name
+                d.clock_offset, d.pair_expires, d.user_id, u.name, d.program_version,
+                d.program_os
          FROM devices d LEFT JOIN users u ON u.id = d.user_id ORDER BY d.id",
     )?;
     let rows = statement
@@ -728,6 +762,8 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
                 "pairing_until": row.get::<_, Option<i64>>(7)?.filter(|t| *t > now()),
                 "user_id": row.get::<_, Option<i64>>(8)?,
                 "user": row.get::<_, Option<String>>(9)?,
+                "program_version": row.get::<_, Option<String>>(10)?,
+                "program_os": row.get::<_, Option<String>>(11)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -951,6 +987,22 @@ async fn device_config(
     }
 }
 
+/// The build a device runs, from its `User-Agent`:
+/// `pact-agent/<commit> (<os>)`. Anything else is ignored.
+fn program(headers: &HeaderMap) -> Option<(String, String)> {
+    let agent = headers.get("user-agent")?.to_str().ok()?;
+    let (version, os) = agent.strip_prefix("pact-agent/")?.split_once(" (")?;
+    let os = os.strip_suffix(')')?;
+    let plain = |text: &str, max: usize| {
+        !text.is_empty()
+            && text.len() <= max
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    };
+    (plain(version, 64) && plain(os, 16)).then(|| (version.to_owned(), os.to_owned()))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -985,6 +1037,7 @@ pub struct DeviceEvent {
 async fn device_report(
     State(state): State<Shared>,
     device: Device,
+    headers: HeaderMap,
     Json(report): Json<Report>,
 ) -> ApiResult<Json<Value>> {
     if report.events.len() > MAX_EVENTS_PER_REPORT
@@ -1039,6 +1092,12 @@ async fn device_report(
         "UPDATE devices SET last_seen = ?1, clock_offset = ?2 WHERE id = ?3",
         params![server_time, offset, device.id],
     )?;
+    if let Some((version, os)) = program(&headers) {
+        transaction.execute(
+            "UPDATE devices SET program_version = ?1, program_os = ?2 WHERE id = ?3",
+            params![version, os, device.id],
+        )?;
+    }
 
     // Usage only goes up within a day. A lower number means the device lost
     // or reset its count, which is worth knowing; the higher one is kept.
@@ -1149,6 +1208,7 @@ async fn device_report(
     Ok(Json(json!({
         "server_time": server_time,
         "device": device.name,
+        "owner": device.owner,
         "others": others,
         "extra": extra,
     })))
@@ -1174,36 +1234,29 @@ struct NewExtension {
     note: String,
 }
 
-/// The Monday-to-Sunday week `day` is in.
-fn week_of(day: NaiveDate) -> (NaiveDate, NaiveDate) {
-    let monday = day - chrono::Duration::days(i64::from(day.weekday().num_days_from_monday()));
-    (monday, monday + chrono::Duration::days(6))
-}
-
-/// A member's weekly allowance, and what they gave themselves that week.
+/// A member's daily allowance, and what they gave themselves on `day`.
 fn allowance(db: &Connection, user: i64, day: NaiveDate) -> ApiResult<(u32, u32)> {
-    let weekly: i64 = db
+    let daily: i64 = db
         .query_row(
-            "SELECT weekly_extra_minutes FROM users WHERE id = ?1",
+            "SELECT daily_extra_minutes FROM users WHERE id = ?1",
             [user],
             |row| row.get(0),
         )
         .optional()?
         .ok_or(ApiError::NotFound)?;
-    let (from, to) = week_of(day);
     let used: i64 = db.query_row(
         "SELECT coalesce(sum(minutes), 0) FROM extensions
-         WHERE user_id = ?1 AND created_by = ?1 AND day >= ?2 AND day <= ?3",
-        params![user, from.to_string(), to.to_string()],
+         WHERE user_id = ?1 AND created_by = ?1 AND day = ?2",
+        params![user, day.to_string()],
         |row| row.get(0),
     )?;
-    Ok((weekly.max(0) as u32, used.max(0) as u32))
+    Ok((daily.max(0) as u32, used.max(0) as u32))
 }
 
 #[derive(Deserialize)]
 struct AllowanceQuery {
     user: Option<i64>,
-    /// Any day of the week wanted; today by default.
+    /// The budget day; today by default.
     day: Option<NaiveDate>,
 }
 
@@ -1214,21 +1267,19 @@ async fn get_allowance(
 ) -> ApiResult<Json<Value>> {
     let who = query.user.unwrap_or(user.id);
     let day = query.day.unwrap_or_else(|| chrono::Utc::now().date_naive());
-    let (weekly, used) = allowance(&state.db(), who, day)?;
-    let (from, to) = week_of(day);
+    let (daily, used) = allowance(&state.db(), who, day)?;
     Ok(Json(json!({
-        "weekly_minutes": weekly,
+        "daily_minutes": daily,
         "used_minutes": used,
-        "left_minutes": weekly.saturating_sub(used),
-        "from": from,
-        "to": to,
+        "left_minutes": daily.saturating_sub(used),
+        "day": day,
     })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetAllowance {
-    weekly_minutes: u32,
+    daily_minutes: u32,
 }
 
 async fn set_allowance(
@@ -1237,14 +1288,14 @@ async fn set_allowance(
     Path(id): Path<i64>,
     Json(body): Json<SetAllowance>,
 ) -> ApiResult<StatusCode> {
-    if body.weekly_minutes > 7 * MAX_EXTRA_MINUTES {
-        return Err(ApiError::BadRequest(
-            "that's more than a week can hold".into(),
-        ));
+    if body.daily_minutes > MAX_EXTRA_MINUTES {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_EXTRA_MINUTES} minutes a day"
+        )));
     }
     let changed = state.db().execute(
-        "UPDATE users SET weekly_extra_minutes = ?1 WHERE id = ?2",
-        params![body.weekly_minutes, id],
+        "UPDATE users SET daily_extra_minutes = ?1 WHERE id = ?2",
+        params![body.daily_minutes, id],
     )?;
     if changed == 0 {
         return Err(ApiError::NotFound);
@@ -1253,7 +1304,7 @@ async fn set_allowance(
 }
 
 /// Approvers give more time to anyone, themselves included. Members give
-/// themselves time from their weekly allowance, for today only, and the
+/// themselves time from their daily allowance, for today only, and the
 /// approvers are told. Takes effect at each device's next report, within a
 /// minute.
 async fn add_extension(
@@ -1285,13 +1336,13 @@ async fn add_extension(
         if (body.day - today).num_days().abs() > 1 {
             return Err(ApiError::BadRequest("more time is for today only".into()));
         }
-        let (weekly, used) = allowance(&db, user.id, body.day)?;
-        let left = weekly.saturating_sub(used);
+        let (daily, used) = allowance(&db, user.id, body.day)?;
+        let left = daily.saturating_sub(used);
         if body.minutes > left {
             return Err(ApiError::BadRequest(if left == 0 {
-                "no more time left this week".into()
+                "no more time left today".into()
             } else {
-                format!("only {left} minutes left this week")
+                format!("only {left} minutes left today")
             }));
         }
     }
@@ -1325,7 +1376,7 @@ async fn add_extension(
                     user.name, body.minutes
                 ),
                 body: match body.note.trim() {
-                    "" => "From their weekly allowance.".to_owned(),
+                    "" => "From their daily allowance.".to_owned(),
                     note => note.to_owned(),
                 },
                 url: format!("/?user={}", user.id),

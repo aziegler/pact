@@ -16,7 +16,8 @@ pub mod signed_key {
 }
 
 pub use budget::{
-    Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, Notice, OTHER_APPS, Review,
+    Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, Notice, OTHER_APPS,
+    OTHERS_GROUP, Others, Review, is_protected,
 };
 pub use event::EventKind;
 pub use sample::Sample;

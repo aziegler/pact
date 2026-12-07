@@ -92,6 +92,8 @@ pub enum ConfigError {
     IdleOutOfRange(u32),
     #[error("a group has an empty name")]
     EmptyGroupName,
+    #[error("{0:?} is kept for programs in no group")]
+    ReservedGroupName(String),
     #[error("two groups are called {0:?}")]
     DuplicateGroup(String),
     #[error("group {0:?} needs at least one app, with no empty names")]

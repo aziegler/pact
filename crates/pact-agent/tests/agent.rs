@@ -397,3 +397,45 @@ fn time_per_program_covers_what_is_in_use_and_running_groups() {
         "background programs aren't recorded"
     );
 }
+
+#[test]
+fn programs_in_no_group_share_one_budget_and_the_one_in_front_closes() {
+    let key = generate_key().unwrap();
+    let mut rules_json = games(60, 0);
+    rules_json["limits"]["others"] = json!({
+        "daily_minutes": 2, "warn_minutes": [1], "allowed": ["terminal"]
+    });
+    let config = signed(&key, rules(rules_json), 1);
+    let mut run = Run::new("others", &key, Some(config), at(5, 14, 0));
+
+    // A group's app and an allowed one don't count as other programs, and
+    // neither does what Windows needs.
+    run.fake().showing("game.exe");
+    run.minutes(1);
+    run.fake().showing("Terminal");
+    run.minutes(1);
+    run.fake().showing("explorer.exe");
+    run.minutes(1);
+    assert_eq!(run.used("Other programs"), 0);
+    assert_eq!(run.used("Games"), 60);
+
+    run.fake().showing("browser");
+    run.minutes(1);
+    run.fake().showing("editor");
+    run.seconds(30);
+    assert_eq!(run.used("Other programs"), 90);
+    assert!(
+        run.fake()
+            .notices
+            .contains(&"Other programs: 1 minute left today.".to_owned())
+    );
+    run.seconds(30);
+    assert_eq!(run.fake().terminated, ["editor"]);
+    // The allowed one stays usable.
+    run.fake().showing("terminal");
+    run.minutes(1);
+    assert_eq!(run.fake().terminated, ["editor"]);
+    run.fake().showing("browser");
+    run.seconds(1);
+    assert_eq!(run.fake().terminated, ["editor", "browser"]);
+}

@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pact_agent::{Platform, Process, Sample};
+use pact_agent::{Link, Platform, Process, Sample};
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
@@ -126,19 +126,43 @@ impl Platform for Linux {
     }
 
     fn notify(&mut self, text: &str) {
+        notify_plain(text);
+    }
+
+    /// With a button: notify-send waits for a click and prints the
+    /// button's name. Older versions without buttons fail at once, and then
+    /// the plain message is shown.
+    fn notify_with_link(&mut self, text: &str, link: &Link) {
         let spawned = Command::new("notify-send")
-            .args(["--app-name=Pact", "--urgency=critical", "Pact", text])
+            .args(["--app-name=Pact", "--urgency=critical"])
+            .arg(format!("--action=more={}", link.label))
+            .args(["Pact", text])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn();
-        match spawned {
-            // Reaped on another thread, so it never becomes a zombie.
-            Ok(mut child) => {
-                thread::spawn(move || child.wait());
+        let Ok(child) = spawned else {
+            return notify_plain(text);
+        };
+        let text = text.to_owned();
+        let url = link.url.clone();
+        thread::spawn(move || {
+            let Ok(output) = child.wait_with_output() else {
+                return;
+            };
+            if !output.status.success() {
+                notify_plain(&text);
+            } else if String::from_utf8_lossy(&output.stdout).trim() == "more"
+                && (url.starts_with("https://") || url.starts_with("http://"))
+            {
+                let _ = Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
-            Err(error) => eprintln!("could not show a notification: {error}"),
-        }
+        });
     }
 
     fn lock(&mut self) {
@@ -216,6 +240,23 @@ pub fn exe_name(pid: u32) -> Option<String> {
         return Some(windows_exe);
     }
     Some(exe)
+}
+
+/// A desktop notification without buttons.
+fn notify_plain(text: &str) {
+    let spawned = Command::new("notify-send")
+        .args(["--app-name=Pact", "--urgency=critical", "Pact", text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawned {
+        // Reaped on another thread, so it never becomes a zombie.
+        Ok(mut child) => {
+            thread::spawn(move || child.wait());
+        }
+        Err(error) => eprintln!("could not show a notification: {error}"),
+    }
 }
 
 struct X {

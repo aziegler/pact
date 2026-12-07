@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use pact_core::signed_key::VerifyingKey;
-use pact_core::{Counting, EventKind, Limits, Notice};
+use pact_core::{Counting, EventKind, Limits, Notice, OTHERS_GROUP};
 
 use crate::files::{Paths, log_to};
 use crate::night::{Night, NightStep};
-use crate::platform::{Platform, Process};
+use crate::platform::{Link, Platform, Process};
 use crate::state::State;
 use crate::store::{ConfigStore, Offer};
 use crate::sync::{self, DayUsage, Job, Report, ReportEvent, Server, Settings, Worker};
@@ -122,6 +122,19 @@ impl<P: Platform> Agent<P> {
             }
         }
         agent.state.clean_stop = false;
+        if let Some(before) = agent.state.program.clone()
+            && before != crate::VERSION
+        {
+            agent.event(
+                unix,
+                &format!(
+                    "program updated from {} to {}",
+                    crate::status::short_commit(&before),
+                    crate::status::short_commit(crate::VERSION)
+                ),
+            );
+        }
+        agent.state.program = Some(crate::VERSION.to_owned());
         agent.event(
             unix,
             &format!("Pact started, rules version {}", agent.store.version()),
@@ -353,12 +366,12 @@ impl<P: Platform> Agent<P> {
             .map(|sample| sample.foreground_exe)
             .filter(|exe| !exe.is_empty())
             .collect();
-        let processes = if limits.groups.is_empty() {
+        let processes = if limits.groups.is_empty() && limits.others.is_none() {
             Vec::new()
         } else {
             self.platform.processes()
         };
-        let active: BTreeSet<String> = limits
+        let mut active: BTreeSet<String> = limits
             .groups
             .iter()
             .filter(|group| match group.counting {
@@ -367,6 +380,14 @@ impl<P: Platform> Agent<P> {
             })
             .map(|group| group.name.clone())
             .collect();
+        // Programs in no group, on screen: one budget for all of them.
+        let others_on_screen: Vec<&String> = on_screen
+            .iter()
+            .filter(|exe| limits.counts_as_other(exe))
+            .collect();
+        if !others_on_screen.is_empty() {
+            active.insert(OTHERS_GROUP.to_owned());
+        }
         for group in &active {
             self.state.ledger.add(group, whole);
         }
@@ -389,14 +410,28 @@ impl<P: Platform> Agent<P> {
         let review = self.state.ledger.review(limits, &active);
         for notice in &review.notices {
             let text = notice_text(notice);
-            self.tell(unix, &text);
+            let group = match notice {
+                Notice::Warning { group, .. } | Notice::LimitReached { group, .. } => group,
+            };
+            self.tell(unix, &text, Some(group));
         }
         for name in &review.closed {
-            let Some(group) = limits.groups.iter().find(|g| &g.name == name) else {
-                continue;
+            // Other programs: whichever of them is in front is closed.
+            let targets: Vec<&Process> = if name == OTHERS_GROUP {
+                processes
+                    .iter()
+                    .filter(|p| {
+                        others_on_screen
+                            .iter()
+                            .any(|exe| exe.eq_ignore_ascii_case(&p.exe))
+                    })
+                    .collect()
+            } else {
+                let Some(group) = limits.groups.iter().find(|g| &g.name == name) else {
+                    continue;
+                };
+                processes.iter().filter(|p| group.matches(&p.exe)).collect()
             };
-            let targets: Vec<&Process> =
-                processes.iter().filter(|p| group.matches(&p.exe)).collect();
             if targets.is_empty() {
                 continue;
             }
@@ -413,7 +448,14 @@ impl<P: Platform> Agent<P> {
                 self.close_notices.insert(name.clone(), at);
                 self.tell(
                     unix,
-                    &format!("{name}: today's limit is used up, so its apps were closed."),
+                    &if name == OTHERS_GROUP {
+                        format!(
+                            "{name}: today's limit is used up, so the program in front was closed."
+                        )
+                    } else {
+                        format!("{name}: today's limit is used up, so its apps were closed.")
+                    },
+                    Some(name),
                 );
                 if !failed.is_empty() {
                     self.problem(unix, &format!("could not close: {}", failed.join(", ")));
@@ -522,6 +564,9 @@ impl<P: Platform> Agent<P> {
     }
 
     fn take_answer(&mut self, answer: sync::Answer) {
+        if answer.owner.is_some() {
+            self.state.owner = answer.owner;
+        }
         if let Some(name) = answer.device
             && self.state.device_name.as_ref() != Some(&name)
         {
@@ -580,10 +625,27 @@ impl<P: Platform> Agent<P> {
         self.state.push_event(unix, kind, message);
     }
 
-    /// A budget notice: shown to whoever uses the device, and reported.
-    fn tell(&mut self, unix: i64, message: &str) {
+    /// A budget notice: shown to whoever uses the device, and reported. With
+    /// a group, and once the server has said whose device this is, it has a
+    /// button to ask for more time.
+    fn tell(&mut self, unix: i64, message: &str, group: Option<&str>) {
         self.record(unix, EventKind::Limit, message);
-        self.platform.notify(message);
+        match self.more_time_link(group) {
+            Some(link) => self.platform.notify_with_link(message, &link),
+            None => self.platform.notify(message),
+        }
+    }
+
+    /// The dashboard's Today page for this device's owner, with "More time…"
+    /// open for `group`: the same page as the phone notification's button.
+    fn more_time_link(&self, group: Option<&str>) -> Option<Link> {
+        let base = self.server.as_ref()?.base().trim_end_matches('/');
+        let owner = self.state.owner?;
+        let group = group?;
+        Some(Link {
+            label: "More time…".to_owned(),
+            url: format!("{base}/?user={owner}&more={}", query_value(group)),
+        })
     }
 }
 
@@ -619,4 +681,17 @@ fn local_text(unix: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| unix.to_string())
+}
+
+/// Encodes text for a URL's query string.
+fn query_value(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }

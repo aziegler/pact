@@ -125,16 +125,19 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
     // A pairing code, while one is waiting to be used: its hash, and until when.
     add_column(db, "devices", "pair_hash", "TEXT")?;
     add_column(db, "devices", "pair_expires", "INTEGER")?;
+    // Which build each device runs, from its reports, for "update available".
+    add_column(db, "devices", "program_version", "TEXT")?;
+    add_column(db, "devices", "program_os", "TEXT")?;
     // Rules, devices and requests belong to a person. Before, there was one
     // set of rules for everyone: it goes to the first approver.
     add_column(db, "configs", "user_id", "INTEGER REFERENCES users (id)")?;
     add_column(db, "devices", "user_id", "INTEGER REFERENCES users (id)")?;
     add_column(db, "requests", "user_id", "INTEGER REFERENCES users (id)")?;
-    // More time a member may give themselves each week, in minutes.
+    // More time a member may give themselves each day, in minutes.
     add_column(
         db,
         "users",
-        "weekly_extra_minutes",
+        "daily_extra_minutes",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     for table in ["configs", "devices", "requests"] {

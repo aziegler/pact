@@ -36,8 +36,8 @@ mod imp {
     use pact_agent::{Agent, Options};
     use pact_core::verify_removal;
     use pact_windows::{
-        HELPER_EXE, SERVICE_NAME, data_dir, paths, program_dir, public_key, removal_token_path,
-        wide,
+        HELPER_EXE, SERVICE_EXE, SERVICE_NAME, UPDATE_FAILED, UPDATE_READY, data_dir, paths,
+        program_dir, public_key, removal_token_path, update_dir, wide,
     };
 
     use crate::log;
@@ -129,6 +129,7 @@ mod imp {
 
         let paths = paths();
         let _ = fs::create_dir_all(&paths.dir);
+        remove_old_programs();
         let samples = Samples::default();
         samples::serve(Arc::clone(&samples));
         let options = Options {
@@ -165,6 +166,20 @@ mod imp {
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            if update_dir().join(UPDATE_READY).exists() {
+                agent.stop("updating to a new version", true);
+                helpers.terminate();
+                match swap_in_update() {
+                    Ok(()) => log("updated: restarting with the new programs"),
+                    Err(error) => {
+                        log(&format!("update failed, keeping this version: {error}"));
+                        let _ = fs::write(update_dir().join(UPDATE_FAILED), &error);
+                    }
+                }
+                // Ending without reporting a stop has Windows start the
+                // service again within seconds, from the new file.
+                std::process::exit(1);
+            }
             if removal_requested(&key) {
                 agent.stop("removed with a signed removal token", true);
                 helpers.terminate();
@@ -180,6 +195,47 @@ mod imp {
             ServiceControlAccept::empty(),
             Duration::ZERO,
         )
+    }
+
+    /// Moves the new programs into place. Windows lets a running program's
+    /// file be renamed but not replaced, so each is renamed aside first;
+    /// a failure puts back what was moved.
+    fn swap_in_update() -> Result<(), String> {
+        let programs = program_dir();
+        let update = update_dir();
+        let aside = |exe: &str| programs.join(format!("{exe}.old"));
+        let mut done: Vec<&str> = Vec::new();
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            let new = update.join(exe);
+            if !new.exists() {
+                continue;
+            }
+            let current = programs.join(exe);
+            let _ = fs::remove_file(aside(exe));
+            let step = fs::rename(&current, aside(exe)).and_then(|()| {
+                fs::rename(&new, &current).inspect_err(|_| {
+                    let _ = fs::rename(aside(exe), &current);
+                })
+            });
+            if let Err(error) = step {
+                for exe in done.iter().rev() {
+                    let _ = fs::rename(programs.join(exe), update.join(exe));
+                    let _ = fs::rename(aside(exe), programs.join(exe));
+                }
+                let _ = fs::remove_file(update.join(UPDATE_READY));
+                return Err(format!("{exe}: {error}"));
+            }
+            done.push(exe);
+        }
+        let _ = fs::remove_dir_all(&update);
+        Ok(())
+    }
+
+    /// The files an update renamed aside, once nothing runs from them.
+    fn remove_old_programs() {
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            let _ = fs::remove_file(program_dir().join(format!("{exe}.old")));
+        }
     }
 
     fn removal_requested(key: &pact_core::signed_key::VerifyingKey) -> bool {

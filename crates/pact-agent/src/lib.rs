@@ -14,8 +14,14 @@ pub mod store;
 pub mod sync;
 
 pub use agent::{Agent, Options};
+
+/// The commit this program was built from, set by CI; "dev" otherwise.
+pub const VERSION: &str = match option_env!("PACT_COMMIT") {
+    Some(commit) => commit,
+    None => "dev",
+};
 pub use files::{Paths, log_to, write_atomic};
-pub use platform::{Platform, Process, Sample};
+pub use platform::{Link, Platform, Process, Sample};
 pub use state::State;
 pub use status::status_text;
 pub use sync::Settings;

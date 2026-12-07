@@ -77,6 +77,10 @@ pub fn Devices() -> Element {
                         } else if let Some(owner) = &device.user {
                             span { class: "chip", "{owner}" }
                         }
+                        ProgramVersion {
+                            device: device.clone(),
+                            downloads: downloads.read().clone().flatten(),
+                        }
                         span { class: "muted small", "added {when(device.created_at)}" }
                         if let Some(until) = device.pairing_until {
                             span { class: "chip", "code valid until {clock(until)}" }
@@ -121,6 +125,82 @@ pub fn Devices() -> Element {
             }
         }
         DownloadsCard { downloads: downloads.read().clone().flatten() }
+    }
+}
+
+/// The first 7 characters of a commit, as GitHub shows them.
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// Which build the device runs, and whether this server offers a newer one.
+#[component]
+fn ProgramVersion(device: Device, downloads: Option<Downloads>) -> Element {
+    let mut open = use_signal(|| false);
+    if device.last_seen.is_none() {
+        return rsx! {};
+    }
+    let latest = downloads
+        .as_ref()
+        .and_then(|d| d.commit.clone())
+        .filter(|c| !c.is_empty() && c != "dev");
+    let version = device.program_version.clone();
+    let os = device.program_os.clone();
+    let file = downloads.as_ref().and_then(|d| {
+        d.files
+            .iter()
+            .find(|f| Some(&f.platform) == os.as_ref())
+            .map(|f| f.name.clone())
+    });
+    let behind = match (&version, &latest) {
+        (Some(v), _) if v == "dev" => false,
+        (Some(v), Some(latest)) => v != latest,
+        // Programs from before versions were reported.
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let label = match &version {
+        Some(v) if v == "dev" => "dev build".to_owned(),
+        Some(v) => format!("program {}", short(v)),
+        None => "older program".to_owned(),
+    };
+    if !behind {
+        let title = if latest.is_some() { "up to date" } else { "" };
+        return rsx! { span { class: "muted small", title: "{title}", "{label}" } };
+    }
+    let windows = os.as_deref() != Some("linux");
+    rsx! {
+        span { class: "chip warn", "{label}: update available" }
+        button { class: "link", onclick: move |_| open.toggle(),
+            if open() { "Hide" } else { "How to update" }
+        }
+        if open() {
+            div { class: "update-steps",
+                if let Some(name) = &file {
+                    p {
+                        a { href: "/downloads/{name}", download: "{name}", "Download {name}" }
+                    }
+                } else {
+                    p { class: "muted", "The downloads are at the bottom of this page." }
+                }
+                if windows {
+                    ol {
+                        li { "On the PC, unzip it and double-click pact-setup.exe." }
+                        li { "Answer Y to \"Update to it?\". For the whole PC, accept the administrator prompt." }
+                        li { "Pact stops normally, takes the new programs and starts again within seconds. Its server, rules and usage stay." }
+                    }
+                    p { class: "muted small",
+                        "From a terminal: pact-setup update (as administrator), or pact-setup update --user."
+                    }
+                } else {
+                    ol {
+                        li { "chmod +x pact-linux" }
+                        li { "./pact-linux install" }
+                    }
+                    p { class: "muted small", "It replaces the installed program and restarts it; settings and usage stay." }
+                }
+            }
+        }
     }
 }
 

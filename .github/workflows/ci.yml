@@ -92,8 +92,8 @@ jobs:
             mkdir -p "$downloads"
             (cd out/devices && zip -q -j "$OLDPWD/$downloads/pact-windows.zip" pact-setup.exe pact-service.exe pact-helper.exe pact-user.exe)
             cp out/devices/pact-linux "$downloads/"
-            printf '{"files":[{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}]}\n' \
-              "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")" \
+            printf '{"commit":"%s","files":[{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}]}\n' \
+              "$PACT_COMMIT" "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")" \
               > "$downloads/downloads.json"
           fi
           tar -czf out/pact-server.tar.gz -C out/server .

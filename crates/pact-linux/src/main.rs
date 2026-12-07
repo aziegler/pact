@@ -179,6 +179,7 @@ fn run() -> Result<(), String> {
         echo: true,
         ..Options::default()
     };
+    let paths_for_stop = paths.clone();
     let mut agent = Agent::start(Linux::new(settings.lock_command), paths, key, options);
     loop {
         agent.tick();
@@ -186,7 +187,7 @@ fn run() -> Result<(), String> {
         if received != 0 {
             let (reason, expected) = match received as i32 {
                 signal_hook::consts::SIGINT => ("interrupted in its terminal".to_owned(), false),
-                signal_hook::consts::SIGTERM => why_terminated(),
+                signal_hook::consts::SIGTERM => why_terminated(&paths_for_stop),
                 other => (format!("signal {other}"), false),
             };
             agent.stop(&reason, expected);
@@ -196,9 +197,28 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// Why systemd sent SIGTERM: the computer shutting down or the session
-/// ending are normal; otherwise someone stopped Pact.
-fn why_terminated() -> (String, bool) {
+/// Left by `install` just before it restarts the service.
+fn restart_request(paths: &Paths) -> PathBuf {
+    paths.dir.join("restart.request")
+}
+
+/// How recent a restart request must be to count.
+const RESTART_REQUEST_FOR: Duration = Duration::from_secs(60);
+
+/// Why systemd sent SIGTERM: the computer shutting down, the session ending
+/// or `install` restarting it are normal; otherwise someone stopped Pact.
+fn why_terminated(paths: &Paths) -> (String, bool) {
+    let request = restart_request(paths);
+    let recent = fs::metadata(&request)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < RESTART_REQUEST_FOR));
+    let _ = fs::remove_file(&request);
+    if recent {
+        return (
+            "restarted by pact-linux install (update or reinstall)".to_owned(),
+            true,
+        );
+    }
     let stopping = |args: &[&str]| {
         std::process::Command::new("systemctl")
             .args(args)
@@ -306,6 +326,10 @@ fn install() -> Result<(), String> {
     fs::write(unit_dir.join(UNIT), unit).map_err(|e| e.to_string())?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT])?;
+    // So the running one reports a normal stop, not someone stopping it.
+    if let Ok(paths) = paths() {
+        let _ = fs::write(restart_request(&paths), "");
+    }
     systemctl(&["restart", UNIT])?;
     println!("installed and running. Follow it with: journalctl --user -u pact -f");
     Ok(())

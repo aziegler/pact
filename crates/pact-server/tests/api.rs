@@ -1388,7 +1388,7 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
 }
 
 #[tokio::test]
-async fn members_take_more_time_from_their_weekly_allowance() {
+async fn members_take_more_time_from_their_daily_allowance() {
     let t = Test::new();
     let parent = t.login("parent").await;
     let him = t.login("him").await;
@@ -1414,7 +1414,7 @@ async fn members_take_more_time_from_their_weekly_allowance() {
             "PUT",
             "/api/users/2/allowance",
             Some(&him),
-            Some(json!({"weekly_minutes": 600})),
+            Some(json!({"daily_minutes": 600})),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "he can't set his own");
@@ -1423,7 +1423,7 @@ async fn members_take_more_time_from_their_weekly_allowance() {
             "PUT",
             "/api/users/2/allowance",
             Some(&parent),
-            Some(json!({"weekly_minutes": 45})),
+            Some(json!({"daily_minutes": 45})),
         )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1434,6 +1434,17 @@ async fn members_take_more_time_from_their_weekly_allowance() {
     assert!(body["error"].as_str().unwrap().contains("15 minutes left"));
     let (status, _, _) = take(15, today + chrono::Duration::days(5)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "today only");
+    // The allowance is per day: tomorrow has its own.
+    let tomorrow = today + chrono::Duration::days(1);
+    let (_, tomorrows, _) = t
+        .call(
+            "GET",
+            &format!("/api/allowance?day={tomorrow}"),
+            Some(&him),
+            None,
+        )
+        .await;
+    assert_eq!(tomorrows["left_minutes"], 45);
     assert_eq!(take(15, today).await.0, StatusCode::OK);
 
     // Time the parent gives doesn't use his allowance.
@@ -1445,7 +1456,7 @@ async fn members_take_more_time_from_their_weekly_allowance() {
     )
     .await;
     let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
-    assert_eq!(allowance["weekly_minutes"], 45);
+    assert_eq!(allowance["daily_minutes"], 45);
     assert_eq!(allowance["used_minutes"], 45);
     assert_eq!(allowance["left_minutes"], 0);
 
@@ -1464,4 +1475,26 @@ async fn members_take_more_time_from_their_weekly_allowance() {
         ]
     );
     assert_eq!(phone.read(&sent[0])["body"], "one more match");
+}
+
+#[tokio::test]
+async fn removing_a_group_is_logged() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(60)))
+        .await;
+    let mut without = rules(60);
+    without["limits"]["groups"] = json!([]);
+    let (status, _, _) = t
+        .call("PUT", "/api/config?user=2", Some(&parent), Some(without))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, events, _) = t
+        .call("GET", "/api/events?user=2", Some(&parent), None)
+        .await;
+    assert_eq!(
+        events[0]["message"],
+        "parent removed the group Games from him's rules: its programs are no longer limited"
+    );
+    assert!(events[0]["device"].is_null());
 }

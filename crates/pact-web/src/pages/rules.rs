@@ -3,7 +3,9 @@
 
 use chrono::{NaiveTime, Weekday};
 use dioxus::prelude::*;
-use pact_core::{Counting, Group, Limits, NightWindow, Rules as RuleSet, Schedule};
+use pact_core::{
+    Counting, Group, Limits, NightWindow, OTHERS_GROUP, Others, Rules as RuleSet, Schedule,
+};
 
 use crate::api::{self, Allowance, ConfigVersion, Created, Device, Saved};
 use crate::util::when;
@@ -338,7 +340,13 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                 }
             }
             for (index, group) in limits.groups.iter().cloned().enumerate() {
-                GroupCard { key: "{index}", index, group, draft }
+                GroupCard {
+                    key: "{index}",
+                    index,
+                    group,
+                    others_limited: limits.others.is_some(),
+                    draft,
+                }
             }
             button {
                 onclick: move |_| {
@@ -355,14 +363,109 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                 },
                 "Add a group"
             }
+            OthersCard { others: limits.others.clone(), draft }
+        }
+    }
+}
+
+/// One budget for every program in no group.
+#[component]
+fn OthersCard(others: Option<Others>, draft: Signal<RuleSet>) -> Element {
+    let mut edit = move |change: &dyn Fn(&mut Others)| {
+        if let Some(others) = draft.write().limits.others.as_mut() {
+            change(others);
+        }
+    };
+    rsx! {
+        div { class: "group",
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: others.is_some(),
+                    onchange: move |e| {
+                        draft.write().limits.others = e.checked().then(|| Others {
+                            daily_minutes: 120,
+                            warn_minutes: vec![15, 5],
+                            grace_minutes: 0,
+                            allowed: vec![],
+                        });
+                    },
+                }
+                strong { "Limit programs that aren't in a group" }
+            }
+            p { class: "muted small",
+                "They share one daily budget, \"{OTHERS_GROUP}\", counted while on screen. Once it's used up, whichever of them comes to the front is closed. What Windows or the desktop needs is never counted."
+            }
+            if let Some(others) = &others {
+                div { class: "fields",
+                    label { "Minutes a day"
+                        NumberField { value: others.daily_minutes, on_change: move |n| edit(&|o| o.daily_minutes = n) }
+                    }
+                    label { "Extra minutes to finish"
+                        NumberField { value: others.grace_minutes, on_change: move |n| edit(&|o| o.grace_minutes = n) }
+                    }
+                    label { "Warn before (minutes)"
+                        MinutesField {
+                            value: others.warn_minutes.clone(),
+                            on_change: move |list: Vec<u32>| edit(&|o| o.warn_minutes = list.clone()),
+                        }
+                    }
+                }
+                label { "Never counted, one per line (such as a terminal or the file manager)"
+                    textarea {
+                        rows: "2",
+                        value: others.allowed.join("\n"),
+                        onchange: move |e| {
+                            let list: Vec<String> = e
+                                .value()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            edit(&|o| o.allowed = list.clone());
+                        },
+                    }
+                }
+            }
         }
     }
 }
 
 #[component]
-fn GroupCard(index: usize, group: Group, draft: Signal<RuleSet>) -> Element {
+fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<RuleSet>) -> Element {
+    let mut confirming = use_signal(|| false);
+    let name = group.name.clone();
+    let after = if others_limited {
+        format!("Its programs will count as {OTHERS_GROUP}.")
+    } else {
+        "Its programs will no longer be limited.".to_owned()
+    };
     rsx! {
         div { class: "group",
+            if confirming() {
+                div { class: "modal-backdrop", onclick: move |_| confirming.set(false),
+                    div {
+                        class: "modal card",
+                        role: "dialog",
+                        onclick: move |e| e.stop_propagation(),
+                        h3 { "Remove the group {name}?" }
+                        p { "{after}" }
+                        p { class: "muted small", "Once saved, this is recorded in the events." }
+                        div { class: "buttons",
+                            button {
+                                class: "primary danger",
+                                onclick: move |_| {
+                                    confirming.set(false);
+                                    draft.write().limits.groups.remove(index);
+                                },
+                                "Remove"
+                            }
+                            button { onclick: move |_| confirming.set(false), "Cancel" }
+                        }
+                    }
+                }
+            }
             div { class: "fields",
                 label { "Name"
                     input {
@@ -409,7 +512,7 @@ fn GroupCard(index: usize, group: Group, draft: Signal<RuleSet>) -> Element {
                     },
                 }
             }
-            button { class: "link danger", onclick: move |_| { draft.write().limits.groups.remove(index); }, "Remove this group" }
+            button { class: "link danger", onclick: move |_| confirming.set(true), "Remove this group" }
         }
     }
 }
@@ -484,7 +587,7 @@ fn MinutesField(value: Vec<u32>, on_change: EventHandler<Vec<u32>>) -> Element {
     }
 }
 
-/// More time a member may give themselves each week. Approvers set it;
+/// More time a member may give themselves each day. Approvers set it;
 /// approvers themselves need none.
 #[component]
 fn AllowanceCard(user: i64) -> Element {
@@ -503,7 +606,7 @@ fn AllowanceCard(user: i64) -> Element {
         Some(Ok(a)) => a.clone(),
         _ => return rsx! {},
     };
-    let shown = typed().unwrap_or_else(|| current.weekly_minutes.to_string());
+    let shown = typed().unwrap_or_else(|| current.daily_minutes.to_string());
     let save = move |event: FormEvent| async move {
         event.prevent_default();
         let Some(text) = typed() else { return };
@@ -511,7 +614,7 @@ fn AllowanceCard(user: i64) -> Element {
             message.set(Some((false, "Give a number of minutes.".into())));
             return;
         };
-        let body = serde_json::json!({ "weekly_minutes": minutes });
+        let body = serde_json::json!({ "daily_minutes": minutes });
         match api::put::<_, ()>(&format!("/api/users/{user}/allowance"), &body).await {
             Ok(()) => {
                 typed.set(None);
@@ -530,7 +633,7 @@ fn AllowanceCard(user: i64) -> Element {
         section { class: "card",
             h2 { "More time" }
             p { class: "muted",
-                "Extra minutes {name} can take on the Today page, for any group, for the same day. Approvers are notified each time. Weeks start on Monday."
+                "Extra minutes {name} can take on the Today page, for any group, for the same day. Approvers are notified each time."
             }
             if me.is_approver() {
                 form { class: "inline", onsubmit: save,
@@ -541,14 +644,14 @@ fn AllowanceCard(user: i64) -> Element {
                             value: "{shown}",
                             oninput: move |e| typed.set(Some(e.value())),
                         }
-                        "minutes a week"
+                        "minutes a day"
                     }
                     button { r#type: "submit", class: "primary", disabled: typed().is_none(), "Save" }
                 }
             } else {
-                p { "{current.weekly_minutes} minutes a week." }
+                p { "{current.daily_minutes} minutes a day." }
             }
-            p { class: "muted small", "Taken this week: {current.used_minutes} min." }
+            p { class: "muted small", "Taken today: {current.used_minutes} min." }
             if let Some((ok, text)) = message() {
                 p { class: if ok { "success" } else { "error" }, "{text}" }
             }

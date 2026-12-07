@@ -36,6 +36,12 @@ pub fn stop_request() -> PathBuf {
     data_dir().join("stop.request")
 }
 
+/// Dropped by `pact-setup update --user`: the running program reports a
+/// normal stop, removes the file and ends, so its file can be replaced.
+pub fn update_request() -> PathBuf {
+    data_dir().join("update.request")
+}
+
 pub fn installed() -> bool {
     program_dir().join(USER_EXE).exists()
 }

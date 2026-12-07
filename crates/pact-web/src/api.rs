@@ -122,10 +122,10 @@ pub struct ConfigVersion {
     pub user_id: Option<i64>,
 }
 
-/// More time a member may give themselves this week.
+/// More time a member may give themselves, for one day.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Allowance {
-    pub weekly_minutes: u32,
+    pub daily_minutes: u32,
     pub used_minutes: u32,
     pub left_minutes: u32,
 }
@@ -177,6 +177,12 @@ pub struct Device {
     pub user_id: Option<i64>,
     #[serde(default)]
     pub user: Option<String>,
+    /// The commit its program was built from, and `windows` or `linux`.
+    /// None until a report from a program new enough to say.
+    #[serde(default)]
+    pub program_version: Option<String>,
+    #[serde(default)]
+    pub program_os: Option<String>,
 }
 
 /// Time in one program, on one device and day.
@@ -248,6 +254,9 @@ pub struct Pairing {
 /// `/downloads/downloads.json`, written by CI next to the device programs.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Downloads {
+    /// The commit the programs were built from.
+    #[serde(default)]
+    pub commit: Option<String>,
     pub files: Vec<Download>,
 }
 

@@ -19,6 +19,10 @@ pub struct Limits {
     /// For `foreground` groups, time stops counting after this long without
     /// keyboard or mouse input.
     pub idle_minutes: u32,
+    /// One budget for every program in no group. Left out when unset, so
+    /// rules without it read the same as before it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub others: Option<Others>,
 }
 
 impl Default for Limits {
@@ -27,8 +31,27 @@ impl Default for Limits {
             groups: Vec::new(),
             day_starts: NaiveTime::from_hms_opt(4, 0, 0).expect("valid time"),
             idle_minutes: 5,
+            others: None,
         }
     }
+}
+
+/// The name the budget for programs in no group is counted under.
+pub const OTHERS_GROUP: &str = "Other programs";
+
+/// A budget for programs in no group, counted while on screen. Once it's
+/// used up, whichever of them comes to the front is closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Others {
+    pub daily_minutes: u32,
+    #[serde(default = "default_warn_minutes")]
+    pub warn_minutes: Vec<u32>,
+    #[serde(default)]
+    pub grace_minutes: u32,
+    /// Programs that never count, such as a terminal or the file manager.
+    #[serde(default)]
+    pub allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,22 +84,49 @@ pub enum Counting {
     Running,
 }
 
-/// Programs that must never be closed, because Windows or Pact needs them.
+/// Programs that must never be closed, because Windows, the Linux desktop or
+/// Pact needs them. They're never in a group, and never count as other
+/// programs.
 const PROTECTED_APPS: &[&str] = &[
+    // Windows
     "csrss.exe",
     "dwm.exe",
     "explorer.exe",
+    "lockapp.exe",
+    "logonui.exe",
     "lsass.exe",
     "pact-helper.exe",
     "pact-service.exe",
     "pact-setup.exe",
+    "pact-user.exe",
+    "searchhost.exe",
     "services.exe",
+    "shellexperiencehost.exe",
     "smss.exe",
+    "startmenuexperiencehost.exe",
     "svchost.exe",
     "system",
     "wininit.exe",
     "winlogon.exe",
+    // Linux desktops
+    "cinnamon",
+    "gnome-shell",
+    "i3",
+    "i3bar",
+    "i3lock",
+    "nemo-desktop",
+    "pact-linux",
+    "plasmashell",
+    "xfce4-panel",
+    "xfdesktop",
+    "xorg",
+    "xss-lock",
 ];
+
+/// Whether Pact must leave a program alone.
+pub fn is_protected(exe: &str) -> bool {
+    PROTECTED_APPS.contains(&exe.to_lowercase().as_str())
+}
 
 fn default_warn_minutes() -> Vec<u32> {
     vec![15, 5]
@@ -92,17 +142,16 @@ impl Limits {
             if group.name.trim().is_empty() {
                 return Err(ConfigError::EmptyGroupName);
             }
+            if group.name == OTHERS_GROUP {
+                return Err(ConfigError::ReservedGroupName(group.name.clone()));
+            }
             if !names.insert(group.name.as_str()) {
                 return Err(ConfigError::DuplicateGroup(group.name.clone()));
             }
             if group.apps.is_empty() || group.apps.iter().any(|app| app.trim().is_empty()) {
                 return Err(ConfigError::NoApps(group.name.clone()));
             }
-            if let Some(app) = group
-                .apps
-                .iter()
-                .find(|app| PROTECTED_APPS.contains(&app.to_lowercase().as_str()))
-            {
+            if let Some(app) = group.apps.iter().find(|app| is_protected(app)) {
                 return Err(ConfigError::ProtectedApp(app.clone()));
             }
             if group.daily_minutes > 24 * 60 {
@@ -115,7 +164,58 @@ impl Limits {
                 return Err(ConfigError::WarnOutOfRange(m));
             }
         }
+        if let Some(others) = &self.others {
+            if others.daily_minutes > 24 * 60 {
+                return Err(ConfigError::DailyOutOfRange(others.daily_minutes));
+            }
+            if others.grace_minutes > 120 {
+                return Err(ConfigError::GraceOutOfRange(others.grace_minutes));
+            }
+            if let Some(&m) = others.warn_minutes.iter().find(|m| !(1..=120).contains(*m)) {
+                return Err(ConfigError::WarnOutOfRange(m));
+            }
+            if others.allowed.iter().any(|app| app.trim().is_empty()) {
+                return Err(ConfigError::NoApps(OTHERS_GROUP.into()));
+            }
+        }
         Ok(())
+    }
+
+    /// The group a program belongs to, if any.
+    pub fn group_of(&self, exe: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.matches(exe))
+    }
+
+    /// Whether time on `exe` counts as other programs: in no group, not
+    /// allowed, and not something Pact must leave alone.
+    pub fn counts_as_other(&self, exe: &str) -> bool {
+        let Some(others) = &self.others else {
+            return false;
+        };
+        !exe.is_empty()
+            && !is_protected(exe)
+            && self.group_of(exe).is_none()
+            && !others
+                .allowed
+                .iter()
+                .any(|app| app.eq_ignore_ascii_case(exe))
+    }
+
+    /// Every budget: the groups, then other programs if they have one. The
+    /// latter matches no program by name.
+    pub fn budgets(&self) -> Vec<Group> {
+        let mut all = self.groups.clone();
+        if let Some(others) = &self.others {
+            all.push(Group {
+                name: OTHERS_GROUP.into(),
+                apps: Vec::new(),
+                daily_minutes: others.daily_minutes,
+                counting: Counting::Foreground,
+                warn_minutes: others.warn_minutes.clone(),
+                grace_minutes: others.grace_minutes,
+            });
+        }
+        all
     }
 
     /// The budget day that `now` belongs to.
@@ -264,7 +364,7 @@ impl Ledger {
     /// use right now, so nobody is warned about an app they haven't opened.
     pub fn review(&mut self, limits: &Limits, active: &BTreeSet<String>) -> Review {
         let mut review = Review::default();
-        for group in &limits.groups {
+        for group in &limits.budgets() {
             let used = self.used(&group.name);
             let in_use = active.contains(&group.name);
             let extra = self.extra(&group.name);

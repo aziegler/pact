@@ -22,7 +22,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use pact_core::{Config, Warning, WarningTracker};
-    use pact_windows::{SAMPLE_PIPE, device_name, load_config, log_to, paths, session};
+    use pact_windows::{
+        SAMPLE_PIPE, device_name, load_config, log_to, paths, read_notices, session,
+    };
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
     use windows::core::w;
@@ -40,6 +42,8 @@ mod imp {
         let mut tracker = WarningTracker::default();
         let mut reported_error: Option<String> = None;
         let mut reporter = Reporter::default();
+        // Messages from before this helper started were shown by another.
+        let mut last_notice = read_notices().last().map_or(0, |notice| notice.id);
 
         loop {
             reporter.send(&session::sample());
@@ -50,6 +54,13 @@ mod imp {
                 // Kept if the file can't be read for a moment.
                 if let Some(name) = device_name() {
                     device = Some(name);
+                }
+            }
+
+            for notice in read_notices() {
+                if notice.id > last_notice {
+                    last_notice = notice.id;
+                    session::show_with_link(&notice.text, notice.link);
                 }
             }
 

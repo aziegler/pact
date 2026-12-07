@@ -48,6 +48,9 @@ pub struct Answer {
     /// This device's name, for night windows that name devices.
     #[serde(default)]
     pub device: Option<String>,
+    /// The person this device belongs to, for links to their dashboard.
+    #[serde(default)]
+    pub owner: Option<i64>,
     /// What the other devices used, for shared budgets.
     #[serde(default)]
     pub others: Option<Others>,
@@ -233,7 +236,13 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
-        .user_agent("pact-agent")
+        // Tells the server which build this is, for "update available". A
+        // header rather than a field: older servers refuse unknown fields.
+        .user_agent(format!(
+            "pact-agent/{} ({})",
+            crate::VERSION,
+            std::env::consts::OS
+        ))
         .build()
         .into()
 }

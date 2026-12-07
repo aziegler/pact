@@ -8,14 +8,17 @@ use dioxus::prelude::*;
 use super::programs::ProgramList;
 use crate::api::{self, AppRow, UsageRow};
 use crate::util::{budget_today, duration, short_day};
-use crate::{Failure, use_viewing};
+use crate::{Failure, use_me, use_viewing};
 
 const DAYS: u64 = 30;
 
 #[component]
 pub fn History() -> Element {
     let user = use_viewing().id();
-    let data = use_resource(move || async move {
+    let me = use_me();
+    // Approvers add programs to anyone's groups; members ask, for their own.
+    let add_for = (me.is_approver() || me.id == user).then_some(user);
+    let mut data = use_resource(move || async move {
         let config = api::config_of(user).await?;
         let limits = config.map(|c| c.rules.limits).unwrap_or_default();
         let to = budget_today(&limits);
@@ -57,7 +60,7 @@ pub fn History() -> Element {
             .or_default() += row.seconds;
     }
     let mut groups: Vec<(String, Option<u32>)> = limits
-        .groups
+        .budgets()
         .iter()
         .map(|g| (g.name.clone(), Some(g.daily_minutes)))
         .collect();
@@ -107,8 +110,10 @@ pub fn History() -> Element {
                 .filter(|row| selected.as_ref().is_none_or(|name| &row.device == name))
                 .cloned()
                 .collect::<Vec<_>>(),
-            groups: limits.groups.clone(),
+            limits: limits.clone(),
             per_day: true,
+            add_for,
+            on_changed: move |_| data.restart(),
         }
     }
 }

@@ -107,6 +107,29 @@ then `pact-setup install night.signed.json`. To change them, increase
 `version`, sign again, and run `pact-setup apply night.signed.json`. An older
 or unsigned config is refused.
 
+### Updating
+
+Each program knows the commit it was built from and tells the server, so the
+Devices page shows "update available" when the server offers a newer build,
+with the download and these steps:
+
+- **Windows:** unzip the new download, double-click `pact-setup.exe` and answer
+  Y to "Update to it?". From a terminal: `pact-setup update` as administrator,
+  or `pact-setup update --user` for the account-only install.
+  - **Whole PC:** setup puts the programs in `C:\Program Files\Pact\update`,
+    which only administrators can write to. The service can't be stopped from
+    outside, so it swaps them in itself: it stops normally, renames its own
+    files aside, moves the new ones in, and Windows starts it again 5 seconds
+    later. If the swap fails, it keeps its version and setup shows why.
+  - **Account only:** the program stops normally and setup replaces and
+    starts it.
+- **Linux:** `./pact-linux install` with the new file replaces the installed
+  one and restarts it.
+
+Settings, rules and usage stay. The dashboard's events show "program updated
+from … to …". Updating stays a deliberate step on the device: nothing is
+pushed from the server.
+
 On the PC, `C:\ProgramData\Pact` holds the rules (`active.signed.json`), the
 server settings (`agent.json`, readable only by administrators: it holds the
 device token), today's usage and unsent reports (`state.json`), and the log
@@ -131,6 +154,16 @@ And for all groups:
 |---|---|---|
 | `day_starts` | When the daily allowance resets | `04:00` |
 | `idle_minutes` | For `foreground`, stop counting after this long without input | `5` |
+| `others` | A budget for programs in no group (see below) | none |
+
+`others` has `daily_minutes`, `warn_minutes`, `grace_minutes` like a group,
+and `allowed`: programs that never count, such as a terminal. Time counts
+while any program in no group is on screen and in use, under the name
+"Other programs". Once it's used up, whichever of them comes to the front is
+closed. Programs Windows, the Linux desktop or Pact need (`explorer.exe`,
+`dwm.exe`, `i3`, `Xorg`…) never count, are never closed, and can't be put in
+a group. Rules that use `others` are refused by device programs older than
+this feature, which keep their last rules; update them first.
 
 How it behaves:
 
@@ -143,11 +176,11 @@ How it behaves:
   anyone including themselves (Today page, "More time…"). Each of that
   person's devices takes it at its next report, within a minute, and a group
   that was closed reopens. It's capped at 12 hours per grant.
-- **His own more time:** an approver sets a weekly allowance for a member
+- **His own more time:** an approver sets a daily allowance for a member
   (their Rules page, "More time"). The member then gives themselves time
   from it on Today, for the current day only, and approvers get a
-  notification each time. Weeks start on Monday; time an approver gives
-  doesn't use the allowance.
+  notification each time. Time an approver gives doesn't use the
+  allowance.
 - Limit notifications have a **More time…** button (on browsers that show
   buttons; elsewhere tapping the notification does the same): it opens
   Today for that person with the group's choices ready.
@@ -238,8 +271,8 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 |---|---|
 | (top) | With more than one person, a row of names chooses whose rules and usage the pages show |
 | Today | Minutes per group against its limit, with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
-| History | 30 days per group, days over the limit in orange |
-| Rules | That person's night windows and budget groups. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
+| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group, each with "Add to a group…" (saved by an approver, sent as a request by a member for their own rules) |
+| Rules | That person's night windows, budget groups and the budget for programs in no group. Removing a group asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
 | Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
 | Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
 | Account | Notifications for this browser, password change; for the approver, people and adding someone |
@@ -281,7 +314,7 @@ The API, all under `/api`:
 | `GET usage?from=&to=&user=`, `GET events?limit=&user=` | logged in | Totals per device, day and group; device events |
 | `GET apps?from=&to=&user=` | logged in | Time per device, day and program |
 | `GET extensions?from=&to=&user=`, `POST extensions` | logged in | More time per person, day and group. Approvers give anyone time and the person is notified; members take their own, today only, within their allowance, and approvers are notified |
-| `GET allowance?user=&day=`, `PUT users/{id}/allowance` | logged in / approver | A member's weekly more-time allowance and what they took that week |
+| `GET allowance?user=&day=`, `PUT users/{id}/allowance` | logged in / approver | A member's daily more-time allowance and what they took that day |
 | `GET push`, `POST push`, `PUT push/{id}`, `DELETE push/{id}`, `POST push/{id}/test` | logged in, own only | Notification subscriptions and their topics |
 | `POST device/pair` | anyone with a code | Trades a pairing code for a new device token, once; at most 10 wrong codes a minute in all |
 | `GET device/config?have=N`, `POST device/report` | device token | Newer signed config; report usage, events and the clock |
@@ -383,7 +416,7 @@ address must use `https://`, so the token never travels in the clear.
 | Idle time | The X screen saver extension |
 | Counting "whenever open" | Your processes in `/proc`. Windows games under Wine count by their `.exe` name, so a group can be shared with Windows |
 | Closing | Asked to stop, then killed if still there 3 seconds later |
-| Messages | `notify-send` |
+| Messages | `notify-send`. Limit messages get a "More time…" button that opens the dashboard, if the notification daemon shows buttons (dunst: its context menu) |
 | Locking | `loginctl lock-session`, which needs a locker listening (light-locker, xss-lock…). Or set your own in `agent.json`: `"lock_command": ["i3lock", "-n"]` |
 
 Files are in `~/.local/state/pact` (or `$PACT_DIR`). `apply <file>` takes a
@@ -417,7 +450,7 @@ Prepare first, because night mode can get in your way:
 | 4 | End `pact-service.exe` from an elevated Task Manager | Comes back within about 5 seconds, and exactly one helper is acting |
 | 5 | `sc stop PactService` as administrator | Access denied |
 | 6 | Log in as a second Windows user | That session gets its own helper |
-| 7 | Wait for the warnings | Sound and dialog at 15, 5 and 1 minutes, also while a full-screen game runs |
+| 7 | Wait for the warnings, with a video playing full screen | A beep and an amber banner at the top at 15, 5 and 1 minutes, above the video, which keeps playing; clicking the banner closes it |
 | 8 | Reach the start time | PC locks |
 | 9 | Unlock during night mode | Locks again within 60 seconds |
 | 10 | Leave it locked for a few minutes, then read `%LOCALAPPDATA%\Pact\helper.log` | Check whether locking while already locked logs errors |
@@ -459,7 +492,9 @@ Save these rules on the dashboard; the PC takes them within a minute.
 | S1 | Change a limit on the dashboard | `status` shows the new version within a minute |
 | S2 | Give the PC to yourself on the Devices page, then use the Test group's app on it and on your Linux PC | Both count against your one budget. Give it back to him: it takes his rules within a minute |
 | S2b | On Today, give him "More time…" +15 for the Test group after it closed | The group reopens within a minute, `status` shows "+ 15 more today" |
-| S2c | Give him 30 minutes a week on his Rules page; log in as him and take 15 | It applies within a minute, you get a notification, Today shows 15 of 30 left |
+| S2c | Give him 30 minutes a day on his Rules page; log in as him and take 15 | It applies within a minute, you get a notification, Today shows 15 of 30 left |
+| S2e | In History, add a program in no group to the Test group; then remove the group on the Rules page | It's counted with the group within a minute; removing asks first, and Today's events say who removed it |
+| S2f | Limit other programs to 2 minutes, with your terminal as never counted; use a browser | Warnings, then the browser closes when it's in front; the terminal and the taskbar keep working |
 | S2d | Turn on limit warnings on your phone, then let his Test group run out | The notification has "More time…", which opens his Today with the choices ready |
 | S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |
 | S4 | Shut the PC down and start it again | Today shows "Pact stopped: Windows is shutting down" as info, not a problem |
@@ -472,11 +507,24 @@ On a standard Windows account, or by choosing 2 when setup asks:
 | # | Do this | Expect |
 |---|---|---|
 | U1 | Double-click `pact-setup.exe`, choose 2, type a code | Installed and running without any administrator prompt; the dashboard shows the PC reporting |
-| U2 | Use a group's app until its limit | Warnings with a beep, then the app closes |
+| U2 | Use a group's app until its limit, with a video full screen in front | Warnings on the amber banner above the video, then the app closes |
+| U2b | On a limit banner, click "More time…" | The browser opens Today for this person with that group's choices showing; the banner closes. Clicking elsewhere on it only closes it |
 | U3 | A night window a few minutes away | Warnings, then the session locks, and locks again after unlocking |
 | U4 | Log out and back in, then shut down and start again | Pact starts by itself; both stops show as info, not problems |
 | U5 | End `pact-user.exe` in Task Manager's Details tab | A problem on the dashboard when it next starts: it wasn't running "without stopping normally" |
 | U6 | `pact-setup uninstall --user` | "Pact stopped: uninstalled with pact-setup" as a problem; gone from startup |
+
+### Update tests
+
+After a push that changes the device programs, once it's deployed:
+
+| # | Do this | Expect |
+|---|---|---|
+| D1 | Devices page | Each PC on the old build shows "update available"; "How to update" offers the right download |
+| D2 | Whole PC: double-click the new `pact-setup.exe`, answer Y | "Pact is updated and running again"; the event "program updated from … to …", stops shown as info; the Devices page shows the new build within a minute |
+| D3 | Run it again | "Pact already runs these programs." |
+| D4 | Account only: the same, without an administrator prompt | As D2 |
+| D5 | Linux: `./pact-linux install` with the new file | As D2 |
 
 ## Known limits
 

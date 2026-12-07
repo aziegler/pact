@@ -180,11 +180,56 @@ fn fetches_rules_and_reports_usage_and_events() {
 
     let devices = server.call("GET", "/api/devices", None);
     assert_eq!(devices[0]["config_version"], 2);
+    // Which build it runs, for "update available" on the dashboard.
+    assert_eq!(devices[0]["program_version"], pact_agent::VERSION);
+    assert_eq!(devices[0]["program_os"], std::env::consts::OS);
 
     // Stopping is reported straight away.
     agent.stop("test over", false);
     let events = server.call("GET", "/api/events?limit=1", None);
     assert_eq!(events[0]["message"], "Pact stopped: test over");
+}
+
+#[test]
+fn limit_messages_link_to_more_time_for_the_owner() {
+    let server = Server::start();
+    let rules = json!({
+        "night": {"windows": [], "warn_minutes": [15], "relock_seconds": 60},
+        "limits": {"groups": [{
+            "name": "Big games", "apps": ["game"], "daily_minutes": 0, "grace_minutes": 0
+        }]}
+    });
+    server.call("PUT", "/api/config", Some(rules));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "PC"})));
+    let owner = server.call("GET", "/api/devices", None)[0]["user_id"]
+        .as_i64()
+        .unwrap();
+
+    let paths = Paths::new(temp_dir("link"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths, server.public, options);
+    until(&mut agent, "rules and the owner", |a| {
+        a.rules_version() == 1 && a.state().owner == Some(owner)
+    });
+    agent.platform().showing("game");
+    until(&mut agent, "the limit message", |a| {
+        !a.platform().links.is_empty()
+    });
+
+    let link = &agent.platform().links[0];
+    assert_eq!(link.label, "More time…");
+    assert_eq!(
+        link.url,
+        format!("{}/?user={owner}&more=Big%20games", server.base)
+    );
 }
 
 #[test]

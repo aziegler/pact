@@ -50,6 +50,12 @@ pub struct State {
     /// This device's name on the server, once it has said.
     #[serde(default)]
     pub device_name: Option<String>,
+    /// The person this device belongs to on the server, once it has said.
+    #[serde(default)]
+    pub owner: Option<i64>,
+    /// The build that last ran, to notice updates and for `status`.
+    #[serde(default)]
+    pub program: Option<String>,
     /// Whether the agent last ended by being asked to stop, rather than
     /// being killed or losing power.
     #[serde(default)]
@@ -70,6 +76,8 @@ impl State {
             dropped: 0,
             next_seq: 0,
             device_name: None,
+            owner: None,
+            program: None,
             clean_stop: false,
             rules_from: None,
         }

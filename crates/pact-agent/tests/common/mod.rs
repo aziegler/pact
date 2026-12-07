@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use chrono::{NaiveDate, NaiveDateTime};
-use pact_agent::{Platform, Process, Sample};
+use pact_agent::{Link, Platform, Process, Sample};
 use pact_core::signed_key::SigningKey;
 use pact_core::{Config, Rules, sign_config};
 
@@ -16,6 +16,7 @@ pub struct Fake {
     pub running: Vec<Process>,
     pub terminated: Vec<String>,
     pub notices: Vec<String>,
+    pub links: Vec<Link>,
     pub locks: u32,
 }
 
@@ -58,6 +59,11 @@ impl Platform for Fake {
 
     fn notify(&mut self, text: &str) {
         self.notices.push(text.to_owned());
+    }
+
+    fn notify_with_link(&mut self, text: &str, link: &Link) {
+        self.notices.push(text.to_owned());
+        self.links.push(link.clone());
     }
 
     fn lock(&mut self) {

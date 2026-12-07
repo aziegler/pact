@@ -2,7 +2,6 @@
 //! front, idle time, locking, and messages.
 
 use std::path::Path;
-use std::thread;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -13,12 +12,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MessageBoxW,
+    GetForegroundWindow, GetWindowThreadProcessId, MB_ICONWARNING,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::PWSTR;
 
-use crate::{Sample, wide};
+use crate::Sample;
 
 /// What's in front in this session, and how long since the last input.
 pub fn sample() -> Sample {
@@ -83,22 +81,14 @@ pub fn lock() -> Result<(), String> {
     unsafe { LockWorkStation() }.map_err(|e| e.to_string())
 }
 
-/// Beeps and shows a message on its own thread: the dialog blocks until
-/// dismissed, and an ignored one must not hold anything up.
+/// Beeps and shows a message on the banner, above everything on screen.
 pub fn show(text: &str) {
-    let text = wide(text);
-    thread::spawn(move || {
-        // SAFETY: `text` and the title outlive the call, and both are
-        // NUL-terminated.
-        unsafe {
-            // Dialogs can stay hidden behind full-screen games; sound can't.
-            let _ = MessageBeep(MB_ICONWARNING);
-            MessageBoxW(
-                None,
-                PCWSTR(text.as_ptr()),
-                w!("Pact"),
-                MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
-            );
-        }
-    });
+    show_with_link(text, None);
+}
+
+/// The same, with a button that opens `link` (label, address).
+pub fn show_with_link(text: &str, link: Option<(String, String)>) {
+    // SAFETY: MessageBeep takes no pointers.
+    let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+    crate::banner::show(text, link);
 }
