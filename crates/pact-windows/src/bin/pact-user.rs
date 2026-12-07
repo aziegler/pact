@@ -36,6 +36,8 @@ mod imp {
     use windows::core::w;
 
     const TICK: Duration = Duration::from_secs(1);
+    /// How often it checks that it still starts at login.
+    const STARTUP_CHECK: Duration = Duration::from_secs(60);
     /// How long Windows' end of session may wait for the last report.
     const END_WAIT: Duration = Duration::from_secs(4);
 
@@ -102,9 +104,14 @@ mod imp {
         let _ = fs::create_dir_all(&paths.dir);
         thread::spawn(move || {
             let mut agent = Agent::start(User, paths, key, Options::default());
+            let mut startup_checked: Option<Instant> = None;
             loop {
                 let started = Instant::now();
                 agent.tick();
+                if startup_checked.is_none_or(|at| at.elapsed() >= STARTUP_CHECK) {
+                    startup_checked = Some(Instant::now());
+                    check_startup(&mut agent);
+                }
                 let stop = fs::read(user::stop_request()).is_ok();
                 let update = fs::read(user::update_request()).is_ok();
                 match ENDING.load(Ordering::SeqCst) {
@@ -133,6 +140,32 @@ mod imp {
             }
         });
         run_window();
+    }
+
+    /// Puts Pact back in startup if it was removed or turned off there, and
+    /// reports it: otherwise it would quietly not start at the next login.
+    fn check_startup(agent: &mut Agent<User>) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        // Only the installed copy, not one started from the download folder.
+        if !exe.parent().is_some_and(|dir| dir.eq(&user::program_dir())) {
+            return;
+        }
+        // Copies from before setup removed it keep the download mark.
+        user::unblock(&exe);
+        match user::ensure_startup(&exe) {
+            Ok(user::Startup::Fine) => {}
+            Ok(user::Startup::Missing) => agent.report_problem(
+                "Pact had been removed from startup apps: put back so it starts at login",
+            ),
+            Ok(user::Startup::TurnedOff) => agent.report_problem(
+                "Pact had been turned off in startup apps (Task Manager or Settings): turned back on",
+            ),
+            Err(error) => agent.report_problem(&format!(
+                "Pact may not start at the next login: could not check startup apps ({error})"
+            )),
+        }
     }
 
     /// A hidden window, only to hear that the session is ending or that

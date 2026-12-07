@@ -85,7 +85,10 @@ It does everything the full install does (rules, counting, warnings, closing
 his own apps, night locks, reports) but, like the Linux version, can be ended
 from Task Manager or removed from startup. That shows on the dashboard: ending
 it as a task is reported as a problem, killing it shows as a gap, and logging
-out or shutting down is normal. Its data is in `%LOCALAPPDATA%\Pact`.
+out or shutting down is normal. While running, it checks every minute that it
+still starts at login: if it was removed or turned off in Task Manager's
+"Startup apps" or in Settings, it puts itself back and reports a problem. Its
+data is in `%LOCALAPPDATA%\Pact`.
 
 ```bat
 pact-setup install --user https://pact.example.org K7M4-QX2P
@@ -512,6 +515,7 @@ On a standard Windows account, or by choosing 2 when setup asks:
 | U3 | A night window a few minutes away | Warnings, then the session locks, and locks again after unlocking |
 | U4 | Log out and back in, then shut down and start again | Pact starts by itself; both stops show as info, not problems |
 | U5 | End `pact-user.exe` in Task Manager's Details tab | A problem on the dashboard when it next starts: it wasn't running "without stopping normally" |
+| U5b | Task Manager › Startup apps › Pact › Disable, wait a minute, log out and in | A problem "turned off in startup apps… turned back on"; Pact is running after the login |
 | U6 | `pact-setup uninstall --user` | "Pact stopped: uninstalled with pact-setup" as a problem; gone from startup |
 
 ### Update tests

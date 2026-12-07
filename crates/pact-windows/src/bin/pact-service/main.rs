@@ -25,7 +25,7 @@ fn main() -> windows_service::Result<()> {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{OsString, c_void};
     use std::fs;
     use std::os::windows::process::CommandExt;
@@ -42,7 +42,7 @@ mod imp {
 
     use crate::log;
     use crate::platform::{Windows, active_sessions};
-    use crate::samples::{self, Samples};
+    use crate::samples::{self, Samples, fresh};
     use windows::Win32::Foundation::{CloseHandle, ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TokenPrimary,
@@ -66,6 +66,9 @@ mod imp {
     const MAX_BACKOFF: Duration = Duration::from_secs(60);
     /// A helper that lived at least this long didn't fail on startup.
     const HEALTHY_RUN: Duration = Duration::from_secs(30);
+    /// How long someone can be logged in without the service seeing their
+    /// screen before it's reported.
+    const BLIND_AFTER: Duration = Duration::from_secs(120);
     /// What stopping may take: the last report to the server.
     const STOP_HINT: Duration = Duration::from_secs(15);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -132,6 +135,9 @@ mod imp {
         remove_old_programs();
         let samples = Samples::default();
         samples::serve(Arc::clone(&samples));
+        let seen = Arc::clone(&samples);
+        let mut blind_since: Option<Instant> = None;
+        let mut blind_reported = false;
         let options = Options {
             // The helpers warn and lock, in each session.
             enforce_night: false,
@@ -188,6 +194,30 @@ mod imp {
             }
             helpers.supervise();
             agent.tick();
+
+            // Someone is logged in but no helper tells what's on screen:
+            // nothing is counted, so say so on the dashboard.
+            if !helpers.sessions.is_empty() && fresh(&seen).is_empty() {
+                let since = *blind_since.get_or_insert_with(Instant::now);
+                if !blind_reported && since.elapsed() >= BLIND_AFTER {
+                    blind_reported = true;
+                    let why = if helpers.helpers.is_empty() {
+                        "no helper is running in the logged-in session"
+                    } else {
+                        "the helper runs but its messages don't reach the service"
+                    };
+                    agent.report_problem(&format!(
+                        "Pact can't see what's on screen, so nothing is counted: {why} \
+                         (details in C:\\ProgramData\\Pact\\agent.log)"
+                    ));
+                }
+            } else {
+                if blind_reported {
+                    log("the screen is visible again");
+                }
+                blind_since = None;
+                blind_reported = false;
+            }
         }
 
         report(
@@ -273,6 +303,10 @@ mod imp {
     struct Helpers {
         helpers: HashMap<u32, Helper>,
         respawn: HashMap<u32, Respawn>,
+        /// The active sessions found at the last check.
+        sessions: Vec<u32>,
+        /// What was already logged, so a lasting state is logged once.
+        noted: HashSet<String>,
     }
 
     impl Helpers {
@@ -303,7 +337,14 @@ mod imp {
                 false
             });
 
-            for session in active_sessions() {
+            self.sessions = active_sessions();
+            if self.sessions.is_empty() {
+                self.note("no active session: nobody is using the PC".into());
+            } else {
+                self.noted
+                    .remove("no active session: nobody is using the PC");
+            }
+            for session in self.sessions.clone() {
                 if self.helpers.contains_key(&session) {
                     continue;
                 }
@@ -314,6 +355,8 @@ mod imp {
                 match spawn_helper(session) {
                     Ok(Some(process)) => {
                         log(&format!("started helper in session {session}"));
+                        self.noted
+                            .retain(|note| !note.starts_with(&format!("session {session}:")));
                         self.helpers.insert(
                             session,
                             Helper {
@@ -323,7 +366,9 @@ mod imp {
                         );
                     }
                     // Nobody is logged in to this session yet, which is normal.
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.note(format!("session {session}: no signed-in user yet"));
+                    }
                     Err(error) => {
                         log(&format!(
                             "could not start helper in session {session}: {error}"
@@ -332,6 +377,12 @@ mod imp {
                         entry.not_before = Some(Instant::now() + entry.backoff);
                     }
                 }
+            }
+        }
+
+        fn note(&mut self, note: String) {
+            if self.noted.insert(note.clone()) {
+                log(&note);
             }
         }
 

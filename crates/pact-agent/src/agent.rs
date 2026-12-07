@@ -308,6 +308,12 @@ impl<P: Platform> Agent<P> {
         self.save(unix);
     }
 
+    /// Records something worth a look that the platform noticed, such as
+    /// Pact being taken out of startup. It's reported with the next sync.
+    pub fn report_problem(&mut self, message: &str) {
+        self.problem(Utc::now().timestamp(), message);
+    }
+
     /// Offers a signed config directly, as `apply` does.
     pub fn offer(&mut self, text: &str, unix: i64, source: &str) {
         self.take(text, unix, source, false);

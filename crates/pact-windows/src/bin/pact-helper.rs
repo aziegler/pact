@@ -17,6 +17,7 @@ fn main() {
 mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -92,17 +93,43 @@ mod imp {
     #[derive(Default)]
     struct Reporter {
         pipe: Option<File>,
+        /// The last error logged, so a lasting one is logged once.
+        logged: Option<String>,
     }
+
+    /// Only what the pipe grants logged-in users: write data, and wait on
+    /// it. Asking for plain "write" would also ask for the right to create
+    /// pipe instances, which the pipe refuses on purpose.
+    const PIPE_ACCESS: u32 = 0x0002 /* FILE_WRITE_DATA */ | 0x0010_0000 /* SYNCHRONIZE */;
 
     impl Reporter {
         fn send(&mut self, sample: &pact_windows::Sample) {
             if self.pipe.is_none() {
-                self.pipe = OpenOptions::new().write(true).open(SAMPLE_PIPE).ok();
+                match OpenOptions::new()
+                    .access_mode(PIPE_ACCESS)
+                    .open(SAMPLE_PIPE)
+                {
+                    Ok(pipe) => {
+                        if self.logged.take().is_some() {
+                            log("connected to the service");
+                        }
+                        self.pipe = Some(pipe);
+                    }
+                    Err(error) => self.note(format!("could not reach the service: {error}")),
+                }
             }
             if let Some(pipe) = &mut self.pipe
-                && pipe.write_all(sample.encode().as_bytes()).is_err()
+                && let Err(error) = pipe.write_all(sample.encode().as_bytes())
             {
+                self.note(format!("lost the service: {error}"));
                 self.pipe = None;
+            }
+        }
+
+        fn note(&mut self, message: String) {
+            if self.logged.as_ref() != Some(&message) {
+                log(&message);
+                self.logged = Some(message);
             }
         }
     }

@@ -251,6 +251,7 @@ but stopping shows on the dashboard):
         fs::create_dir_all(&update)?;
         for exe in [SERVICE_EXE, HELPER_EXE] {
             fs::copy(here.join(exe), update.join(exe))?;
+            user::unblock(&update.join(exe));
         }
         // Last: the service acts on this.
         fs::write(update.join(UPDATE_READY), "")?;
@@ -270,10 +271,25 @@ but stopping shows on the dashboard):
                     .into(),
             );
         }
+        keep_setup_copy(&here, &program_dir());
         // Windows starts it again 5 seconds after it ends.
         thread::sleep(Duration::from_secs(7));
         println!("Pact is updated and running again.");
         Ok(())
+    }
+
+    /// Leaves a copy of this program next to the installed ones, so `status`
+    /// and `update` are always at hand.
+    fn keep_setup_copy(here: &Path, programs: &Path) {
+        if here == programs {
+            return;
+        }
+        let target = programs.join("pact-setup.exe");
+        if let Ok(me) = std::env::current_exe()
+            && fs::copy(me, &target).is_ok()
+        {
+            user::unblock(&target);
+        }
     }
 
     /// Stops the account's program normally, replaces it and starts it again.
@@ -307,6 +323,9 @@ but stopping shows on the dashboard):
             }
             thread::sleep(Duration::from_millis(500));
             copied = fs::copy(&new, &exe);
+        }
+        if copied.is_ok() {
+            user::unblock(&exe);
         }
         copied.map_err(|e| {
             // Programs from before updates existed don't answer the request.
@@ -410,7 +429,9 @@ but stopping shows on the dashboard):
         fs::create_dir_all(&programs)?;
         for exe in [SERVICE_EXE, HELPER_EXE] {
             fs::copy(here.join(exe), programs.join(exe))?;
+            user::unblock(&programs.join(exe));
         }
+        keep_setup_copy(&here, &programs);
 
         let paths = paths();
         fs::create_dir_all(&paths.dir)?;
@@ -523,6 +544,7 @@ but stopping shows on the dashboard):
         fs::create_dir_all(&programs)?;
         let exe = programs.join(user::USER_EXE);
         fs::copy(here.join(user::USER_EXE), &exe)?;
+        user::unblock(&exe);
         let paths = user::paths();
         fs::create_dir_all(&paths.dir)?;
         write_atomic(&paths.settings(), &serde_json::to_string_pretty(&settings)?)?;
