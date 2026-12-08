@@ -84,12 +84,24 @@ mod imp {
     }
 
     pub fn main() {
+        // Written before anything else, to tell "Windows didn't start it"
+        // from "it started and ended at once".
+        let paths = user::paths();
+        let _ = fs::create_dir_all(&paths.dir);
+        log(&format!(
+            "launched from {}",
+            std::env::current_exe()
+                .map(|exe| exe.display().to_string())
+                .unwrap_or_default()
+        ));
+        std::panic::set_hook(Box::new(|info| log(&format!("crashed: {info}"))));
         // SAFETY: the name is a valid static string; the handle is kept for
         // the life of the process, since it marks that one is running.
         unsafe {
             if CreateMutexW(None, true, w!("Local\\PactUser")).is_ok()
                 && GetLastError() == ERROR_ALREADY_EXISTS
             {
+                log("already running in this session: this copy ends");
                 return;
             }
         }
@@ -100,8 +112,6 @@ mod imp {
                 return;
             }
         };
-        let paths = user::paths();
-        let _ = fs::create_dir_all(&paths.dir);
         thread::spawn(move || {
             let mut agent = Agent::start(User, paths, key, Options::default());
             let mut startup_checked: Option<Instant> = None;

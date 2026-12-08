@@ -585,6 +585,10 @@ but stopping shows on the dashboard):
                 "/f",
             ],
         )?;
+        // A second way to start at login, handled apart from the registry.
+        if let Err(error) = user::create_shortcut(&exe, &user::startup_shortcut()) {
+            println!("note: could not add Pact to the Startup folder: {error}");
+        }
         Command::new(&exe).spawn()?;
         println!("Pact is installed for this account and running, as {name:?} on the server.");
         println!("It starts at every login.");
@@ -627,6 +631,7 @@ but stopping shows on the dashboard):
             "reg.exe",
             &["delete", user::RUN_KEY, "/v", user::RUN_VALUE, "/f"],
         );
+        let _ = fs::remove_file(user::startup_shortcut());
         // The program may take a moment to let go of its file.
         let mut removed = fs::remove_dir_all(user::program_dir());
         for _ in 0..10 {
