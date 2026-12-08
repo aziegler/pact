@@ -222,7 +222,14 @@ pub fn exe_name(pid: u32) -> Option<String> {
     let proc = Path::new("/proc").join(pid.to_string());
     let exe = fs::read_link(proc.join("exe"))
         .ok()
-        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        .and_then(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        // The kernel adds " (deleted)" when the file was replaced while the
+        // program runs, as when Firefox updates itself.
+        .map(|name| {
+            name.strip_suffix(" (deleted)")
+                .map(str::to_owned)
+                .unwrap_or(name)
+        });
     let Some(exe) = exe else {
         // Not allowed to read the link, or a kernel thread.
         let comm = fs::read_to_string(proc.join("comm")).ok()?;

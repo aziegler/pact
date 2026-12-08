@@ -26,11 +26,17 @@ pub fn History() -> Element {
         let range = format!("from={from}&to={to}&user={user}");
         let rows = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
         let apps = api::get::<Vec<AppRow>>(&format!("/api/apps?{range}")).await?;
-        Ok::<_, api::ApiError>((limits, from, rows, apps))
+        let owned: Vec<String> = api::get::<Vec<api::Device>>("/api/devices")
+            .await?
+            .into_iter()
+            .filter(|d| !d.revoked && d.user_id == Some(user))
+            .map(|d| d.name)
+            .collect();
+        Ok::<_, api::ApiError>((limits, from, rows, apps, owned))
     });
     // None shows every device added up.
     let mut device = use_signal(|| None::<String>);
-    let (limits, from, rows, apps) = match &*data.read() {
+    let (limits, from, rows, apps, owned) = match &*data.read() {
         None => return rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
         Some(Ok(data)) => data.clone(),
@@ -39,11 +45,13 @@ pub fn History() -> Element {
     let days: Vec<NaiveDate> = (0..DAYS)
         .filter_map(|offset| from.checked_add_days(Days::new(offset)))
         .collect();
-    // Devices with usage in these days, including revoked ones.
+    // The person's devices, plus any with usage in these days (revoked or
+    // moved since), so each can be looked at on its own.
     let devices: BTreeSet<String> = rows
         .iter()
         .map(|row| row.device.clone())
         .chain(apps.iter().map(|row| row.device.clone()))
+        .chain(owned)
         .collect();
     let selected = device().filter(|name| devices.contains(name));
 
