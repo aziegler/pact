@@ -57,6 +57,9 @@ pub struct Answer {
     /// Extra time granted for the same day, per group.
     #[serde(default)]
     pub extra: Option<Others>,
+    /// Whether the owner can take more time themselves today.
+    #[serde(default)]
+    pub more_time: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

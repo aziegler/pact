@@ -233,6 +233,57 @@ fn limit_messages_link_to_more_time_for_the_owner() {
 }
 
 #[test]
+fn no_more_time_button_without_an_allowance() {
+    let server = Server::start();
+    server.call(
+        "POST",
+        "/api/users",
+        Some(json!({"name": "kid", "password": PASSWORD, "role": "member"})),
+    );
+    let kid = server
+        .call("GET", "/api/users", None)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "kid")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let rules = json!({
+        "night": {"windows": [], "warn_minutes": [15], "relock_seconds": 60},
+        "limits": {"groups": [{
+            "name": "Games", "apps": ["game"], "daily_minutes": 0, "grace_minutes": 0
+        }]}
+    });
+    server.call("PUT", &format!("/api/config?user={kid}"), Some(rules));
+    let device = server.call(
+        "POST",
+        "/api/devices",
+        Some(json!({"name": "Kid PC", "user": kid})),
+    );
+
+    let paths = Paths::new(temp_dir("no-allowance"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths, server.public, options);
+    // The first report has no usage yet; once there is some, the server
+    // says whether the kid can take time.
+    agent.platform().showing("game");
+    until(&mut agent, "the limit message and the allowance", |a| {
+        !a.platform().notices.is_empty() && a.state().more_time == Some(false)
+    });
+    assert!(agent.platform().links.is_empty());
+    assert!(agent.state().later_tonight_url().is_none());
+}
+
+#[test]
 fn enrolling_while_running_takes_effect_without_a_restart() {
     let server = Server::start();
     server.call("PUT", "/api/config", Some(rules(60)));

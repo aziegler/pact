@@ -584,6 +584,9 @@ impl<P: Platform> Agent<P> {
     }
 
     fn take_answer(&mut self, answer: sync::Answer) {
+        if answer.more_time.is_some() {
+            self.state.more_time = answer.more_time;
+        }
         if answer.owner.is_some() {
             self.state.owner = answer.owner;
         }
@@ -682,6 +685,9 @@ impl<P: Platform> Agent<P> {
     /// The dashboard's Today page for this device's owner, with "More time…"
     /// open for `group`: the same page as the phone notification's button.
     fn later_tonight_link(&self) -> Option<Link> {
+        if !self.state.offers_more_time() {
+            return None;
+        }
         let base = self.server.as_ref()?.base().trim_end_matches('/');
         let owner = self.state.owner?;
         Some(Link {
@@ -691,6 +697,9 @@ impl<P: Platform> Agent<P> {
     }
 
     fn more_time_link(&self, group: Option<&str>) -> Option<Link> {
+        if !self.state.offers_more_time() {
+            return None;
+        }
         let base = self.server.as_ref()?.base().trim_end_matches('/');
         let owner = self.state.owner?;
         let group = group?;

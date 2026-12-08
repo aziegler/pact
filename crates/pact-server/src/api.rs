@@ -1201,6 +1201,17 @@ async fn device_report(
         None => Value::Null,
     };
 
+    // Whether the owner can take more time themselves today, so devices
+    // only offer the "More time…" and "Later tonight…" buttons when they can.
+    // Before any usage, the server's date stands in for the device's day.
+    let day = report
+        .usage
+        .iter()
+        .map(|u| u.day)
+        .max()
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let more_time = can_take_time(&transaction, device.owner, day)?;
+
     transaction.commit()?;
     for (topic, message) in report_notifications(&device, &notable, server_time) {
         let targets = push::targets(&db, topic, Audience::All)?;
@@ -1212,7 +1223,22 @@ async fn device_report(
         "owner": device.owner,
         "others": others,
         "extra": extra,
+        "more_time": more_time,
     })))
+}
+
+/// Approvers always can; members while their daily allowance lasts.
+fn can_take_time(db: &Connection, user: i64, day: NaiveDate) -> ApiResult<bool> {
+    let role: Option<String> = db
+        .query_row("SELECT role FROM users WHERE id = ?1", [user], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if role.as_deref() == Some("approver") {
+        return Ok(true);
+    }
+    let (daily, used) = allowance(db, user, day)?;
+    Ok(daily > used)
 }
 
 // ---------------------------------------------------------------- more time

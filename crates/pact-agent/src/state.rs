@@ -68,6 +68,11 @@ pub struct State {
     /// Kept past the day's end: that night may still be going on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub night_delays: BTreeMap<NaiveDate, u32>,
+    /// Whether the owner can take more time themselves, as the server last
+    /// said: if not, no "More time…" or "Later tonight…" buttons. Unknown
+    /// (older servers) shows them.
+    #[serde(default)]
+    pub more_time: Option<bool>,
 }
 
 impl State {
@@ -86,6 +91,7 @@ impl State {
             clean_stop: false,
             rules_from: None,
             night_delays: BTreeMap::new(),
+            more_time: None,
         }
     }
 
@@ -97,9 +103,17 @@ impl State {
             .collect()
     }
 
+    /// Whether to show buttons for taking more time.
+    pub fn offers_more_time(&self) -> bool {
+        self.more_time != Some(false)
+    }
+
     /// The dashboard page to move tonight's night mode later, once the
     /// device knows its server and owner.
     pub fn later_tonight_url(&self) -> Option<String> {
+        if !self.offers_more_time() {
+            return None;
+        }
         let base = self.rules_from.as_deref()?.trim_end_matches('/');
         let owner = self.owner?;
         Some(format!("{base}/?user={owner}&more=Night%20mode"))
