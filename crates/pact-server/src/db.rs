@@ -128,6 +128,8 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
     // Which build each device runs, from its reports, for "update available".
     add_column(db, "devices", "program_version", "TEXT")?;
     add_column(db, "devices", "program_os", "TEXT")?;
+    // Off holds a device at its build, such as while trying one.
+    add_column(db, "devices", "auto_update", "INTEGER NOT NULL DEFAULT 1")?;
     // Rules, devices and requests belong to a person. Before, there was one
     // set of rules for everyone: it goes to the first approver.
     add_column(db, "configs", "user_id", "INTEGER REFERENCES users (id)")?;

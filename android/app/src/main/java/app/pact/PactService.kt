@@ -53,12 +53,20 @@ class PactService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
-        stopAgent("Pact's accessibility service was turned off", expected = false)
+        if (Updates.installing(this)) {
+            stopAgent("updating to a new version", expected = true)
+        } else {
+            stopAgent("Pact's accessibility service was turned off", expected = false)
+        }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        stopAgent("the app was stopped", expected = false)
+        if (Updates.installing(this)) {
+            stopAgent("updating to a new version", expected = true)
+        } else {
+            stopAgent("the app was stopped", expected = false)
+        }
         runCatching { unregisterReceiver(shutdown) }
         super.onDestroy()
     }
@@ -78,6 +86,7 @@ class PactService : AccessibilityService() {
                 val started = SystemClock.elapsedRealtime()
                 try {
                     created.tick()
+                    created.takeUpdate()?.let { Updates.ready(this, it) }
                     checkPermissions(created)
                 } catch (error: Exception) {
                     Log.e(TAG, "tick failed", error)

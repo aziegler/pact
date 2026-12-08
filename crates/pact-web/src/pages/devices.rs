@@ -81,6 +81,15 @@ pub fn Devices() -> Element {
                             device: device.clone(),
                             downloads: downloads.read().clone().flatten(),
                         }
+                        if me.is_approver() {
+                            AutoUpdate {
+                                id: device.id,
+                                on: device.auto_update,
+                                on_done: move |_| data.restart(),
+                            }
+                        } else if !device.auto_update {
+                            span { class: "muted small", "updates held" }
+                        }
                         span { class: "muted small", "added {when(device.created_at)}" }
                         if let Some(until) = device.pairing_until {
                             span { class: "chip", "code valid until {clock(until)}" }
@@ -447,6 +456,37 @@ fn AddDevice(people: Vec<api::Me>, owner: i64, on_added: EventHandler<Code>) -> 
             if let Some(message) = error() {
                 p { class: "error", "{message}" }
             }
+        }
+    }
+}
+
+/// Whether a device updates itself to newer builds. Off holds it at its
+/// build, such as while trying one.
+#[component]
+fn AutoUpdate(id: i64, on: bool, on_done: EventHandler<()>) -> Element {
+    let mut error = use_signal(|| None::<String>);
+    rsx! {
+        label {
+            class: "small",
+            title: "Installs newer builds by itself (on a phone, after he confirms)",
+            input {
+                r#type: "checkbox",
+                checked: on,
+                onchange: move |e| async move {
+                    let body = serde_json::json!({ "auto_update": e.checked() });
+                    match api::put::<_, ()>(&format!("/api/devices/{id}"), &body).await {
+                        Ok(()) => {
+                            error.set(None);
+                            on_done.call(());
+                        }
+                        Err(e) => error.set(Some(e.to_string())),
+                    }
+                },
+            }
+            " update automatically"
+        }
+        if let Some(message) = error() {
+            span { class: "error", "{message}" }
         }
     }
 }

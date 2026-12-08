@@ -8,3 +8,4 @@ publish.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 pact-core = { path = "../pact-core" }
 serde_json = "1"
+sha2 = "0.11"

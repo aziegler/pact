@@ -11,6 +11,11 @@
 #   secret   PACT_ANDROID_KEYSTORE           keys/pact-android.jks, base64:
 #                                            the Android app is built with it
 #   secret   PACT_ANDROID_KEYSTORE_PASSWORD  keys/pact-android.password
+#   variable PACT_RELEASE_PUBLIC_KEY  keys/release/pact.pub: built into the
+#                                     device programs, which then update
+#                                     themselves to newer signed builds
+#   secret   PACT_RELEASE_SIGNING_KEY keys/release/pact.key: signs the list
+#                                     of each build's device programs
 name: CI
 
 on:
@@ -48,6 +53,10 @@ jobs:
       PACT_PUBLIC_KEY: ${{ vars.PACT_PUBLIC_KEY }}
       PACT_SERVER: ${{ vars.DEPLOY_HOST && format('https://{0}', vars.DEPLOY_HOST) || '' }}
       PACT_COMMIT: ${{ github.sha }}
+      # Counts up with each run: devices only update to a higher build.
+      PACT_BUILD: ${{ github.run_number }}
+      # Devices only take release lists signed with this key's private half.
+      PACT_RELEASE_KEY: ${{ vars.PACT_RELEASE_PUBLIC_KEY }}
       PACT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PACT_ANDROID_KEYSTORE_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
@@ -85,8 +94,6 @@ jobs:
         if: env.PACT_PUBLIC_KEY != '' && env.PACT_ANDROID_KEYSTORE_PASSWORD != ''
         env:
           KEYSTORE: ${{ secrets.PACT_ANDROID_KEYSTORE }}
-          # Each build installs over the previous one.
-          PACT_VERSION_CODE: ${{ github.run_number }}
         run: |
           cargo install --locked cargo-ndk@4.1.2
           mkdir -p keys
@@ -103,6 +110,8 @@ jobs:
           retention-days: 30
 
       - name: Package the server, with the device programs to download
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.PACT_RELEASE_SIGNING_KEY }}
         run: |
           mkdir -p out/server
           cp target/x86_64-unknown-linux-musl/release/pact-server out/server/
@@ -119,6 +128,17 @@ jobs:
               files+=$(printf ',{"name":"pact-android.apk","platform":"android","size":%s}' "$(stat -c %s "$downloads/pact-android.apk")")
             fi
             printf '{"commit":"%s","files":[%s]}\n' "$PACT_COMMIT" "$files" > "$downloads/downloads.json"
+            # The programs one by one, with their signed list, for automatic updates.
+            cp out/devices/pact-{service,helper,user}.exe "$downloads/"
+            if [[ -n "$RELEASE_SIGNING_KEY" ]]; then
+              key=$(mktemp)
+              echo "$RELEASE_SIGNING_KEY" > "$key"
+              cargo run --release --locked -q -p pact-admin -- release "$key" "$PACT_BUILD" "$PACT_COMMIT" \
+                "$downloads/release.signed.json" \
+                "$downloads"/pact-{service,helper,user}.exe "$downloads/pact-linux" \
+                $(ls "$downloads"/pact-android.apk 2>/dev/null)
+              rm -f "$key"
+            fi
           fi
           tar -czf out/pact-server.tar.gz -C out/server .
       - uses: actions/upload-artifact@v7

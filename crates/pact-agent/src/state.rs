@@ -73,6 +73,9 @@ pub struct State {
     /// (older servers) shows them.
     #[serde(default)]
     pub more_time: Option<bool>,
+    /// From the server: false when this device is held at its build.
+    #[serde(default)]
+    pub updates: Option<bool>,
 }
 
 impl State {
@@ -92,6 +95,7 @@ impl State {
             rules_from: None,
             night_delays: BTreeMap::new(),
             more_time: None,
+            updates: None,
         }
     }
 

@@ -141,6 +141,7 @@ mod imp {
         let options = Options {
             // The helpers warn and lock, in each session.
             enforce_night: false,
+            update_files: vec![SERVICE_EXE, HELPER_EXE],
             ..Options::default()
         };
         let mut agent = Agent::start(Windows::new(samples), paths, key, options);
@@ -194,6 +195,13 @@ mod imp {
             }
             helpers.supervise();
             agent.tick();
+            // A newer build, checked: staged for the swap above, next round.
+            if let Some(update) = agent.take_update()
+                && let Err(error) = stage_update(&update)
+            {
+                log(&format!("could not stage the update: {error}"));
+                agent.update_failed(&error);
+            }
 
             // Someone is logged in but no helper tells what's on screen:
             // nothing is counted, so say so on the dashboard.
@@ -225,6 +233,19 @@ mod imp {
             ServiceControlAccept::empty(),
             Duration::ZERO,
         )
+    }
+
+    /// Puts a downloaded build where `pact-setup update` would, so the
+    /// service swaps it in as for a manual update.
+    fn stage_update(update: &pact_agent::Update) -> Result<(), String> {
+        let staged = update_dir();
+        let _ = fs::remove_dir_all(&staged);
+        fs::create_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            fs::copy(update.file(exe), staged.join(exe)).map_err(|e| format!("{exe}: {e}"))?;
+        }
+        // Last: the service acts on this.
+        fs::write(staged.join(UPDATE_READY), "").map_err(|e| e.to_string())
     }
 
     /// Moves the new programs into place. Windows lets a running program's

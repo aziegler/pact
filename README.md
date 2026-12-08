@@ -131,8 +131,36 @@ with the download and these steps:
   one and restarts it.
 
 Settings, rules and usage stay. The dashboard's events show "program updated
-from … to …". Updating stays a deliberate step on the device: nothing is
-pushed from the server.
+from … to …".
+
+#### Automatic updates
+
+Windows (both installs) and Android update themselves. About a minute after
+starting, then every 6 hours, they fetch `/downloads/release.signed.json`
+from the server: the list of the newest build's programs, with each file's
+size and SHA-256. A device takes a build only if:
+
+- the list is signed with the **release key** built into it
+  (`keys/release/pact.key`, held as a CI secret, never on the server)
+- its build number (CI's run number) is higher than its own
+- every file matches the list
+
+So whoever controls the server alone can't push a program, nor an older
+build. Then:
+
+- **Windows, whole PC:** the service stages the files and swaps them in as
+  for `pact-setup update`.
+- **Windows, account only:** `pact-user.exe` renames itself aside, puts the
+  new one in place, starts it and ends.
+- **Android:** a notification says a new version is ready; tapping it, or
+  Install update in the app, asks to confirm. Android also refuses an APK not
+  signed with the app's key. The app needs "Install unknown apps" once
+  (step 4 in the app).
+
+Untick **update automatically** for a device on the Devices page to hold it
+at its build, such as while trying one. Linux and programs built without
+the release key (local builds without `keys/release/pact.pub`) don't update
+themselves.
 
 On the PC, `C:\ProgramData\Pact` holds the rules (`active.signed.json`), the
 server settings (`agent.json`, readable only by administrators: it holds the
@@ -572,6 +600,9 @@ After a push that changes the device programs, once it's deployed:
 | D5 | Linux: `./pact-linux install` with the new file | As D2 |
 
 ## Known limits
+
+- **Release key:** whoever holds `keys/release/pact.key` (you, and CI through
+  its secret) can update every device. Keep it off the VPS.
 
 - **Clock:** the schedule follows the PC's clock, so changing the time avoids it.
   The server notices a clock more than 5 minutes off and shows it as a problem.

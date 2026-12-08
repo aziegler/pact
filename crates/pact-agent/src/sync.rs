@@ -68,6 +68,9 @@ pub struct Answer {
     /// Whether the owner can take more time themselves today.
     #[serde(default)]
     pub more_time: Option<bool>,
+    /// Whether this device may update itself; it may unless told otherwise.
+    #[serde(default)]
+    pub updates: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -243,7 +246,7 @@ impl Server {
     }
 }
 
-fn http_agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)

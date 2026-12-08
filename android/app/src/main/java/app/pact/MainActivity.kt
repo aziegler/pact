@@ -17,6 +17,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import uniffi.pact_android.buildNumber
 import uniffi.pact_android.builtInServer
 import uniffi.pact_android.enroll
 import uniffi.pact_android.isEnrolled
@@ -30,6 +31,8 @@ import uniffi.pact_android.version
  */
 class MainActivity : Activity() {
     private lateinit var column: LinearLayout
+    /** The last word from an install, until the screen is drawn again. */
+    private var updateNote: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,6 +41,33 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(24), dp(20), dp(24))
         }
         setContentView(ScrollView(this).apply { addView(column) })
+        handle(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+        render()
+    }
+
+    /** From the "update ready" notification, or Android's install result. */
+    private fun handle(intent: Intent?) {
+        when (intent?.action) {
+            Updates.ACTION_INSTALL -> {
+                val apk = Updates.pending(this)
+                if (apk != null && Updates.allowed(this)) startInstall(apk)
+            }
+            Updates.ACTION_STATUS -> updateNote = Updates.result(this, intent)
+        }
+    }
+
+    private fun startInstall(apk: java.io.File) {
+        updateNote = try {
+            Updates.install(this, apk)
+            "Installing…"
+        } catch (error: Exception) {
+            "Could not start the update: ${error.message}"
+        }
     }
 
     override fun onResume() {
@@ -107,9 +137,31 @@ class MainActivity : Activity() {
             button("Open App info") { openAppSettings() }
         }
 
+        heading("4. Updates")
+        val apk = Updates.pending(this)
+        when {
+            !Updates.allowed(this) -> {
+                text("To update itself, Pact needs permission to install apps. Turn on \"Allow from this source\".")
+                button("Open settings") {
+                    startActivity(
+                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
+                    )
+                }
+            }
+            apk != null -> {
+                text("A new version is ready.")
+                button("Install update") {
+                    startInstall(apk)
+                    render()
+                }
+            }
+            else -> text("Up to date. New versions are downloaded automatically and installed after you confirm.")
+        }
+        updateNote?.let { text(it) }
+
         heading("Status")
         text(status(dir)).typeface = Typeface.MONOSPACE
-        text("Build ${version().take(7)}").alpha = 0.6f
+        text("Build ${buildNumber()} (${version().take(7)})").alpha = 0.6f
     }
 
     private fun notificationsAllowed() =

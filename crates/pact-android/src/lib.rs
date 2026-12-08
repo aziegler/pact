@@ -120,7 +120,11 @@ impl PactAgent {
         let key = public_key()?;
         let paths = paths(&dir);
         std::fs::create_dir_all(&paths.dir).map_err(|e| PactError::Failed(e.to_string()))?;
-        let agent = Agent::start(Bridge(phone), paths, key, Options::default());
+        let options = Options {
+            update_files: vec![APK],
+            ..Options::default()
+        };
+        let agent = Agent::start(Bridge(phone), paths, key, options);
         Ok(Arc::new(PactAgent {
             agent: Mutex::new(agent),
         }))
@@ -140,6 +144,31 @@ impl PactAgent {
     pub fn report_problem(&self, message: String) {
         self.lock().report_problem(&message);
     }
+
+    /// A newer build, downloaded and checked against the signed release
+    /// list, once. The app asks to install it.
+    pub fn take_update(&self) -> Option<ReadyUpdate> {
+        let update = self.lock().take_update()?;
+        Some(ReadyUpdate {
+            build: update.release.build,
+            apk: update.file(APK).display().to_string(),
+        })
+    }
+
+    /// The update couldn't be installed: reported, and tried again soon.
+    pub fn update_failed(&self, message: String) {
+        self.lock().update_failed(&message);
+    }
+}
+
+/// The app's file under the server's `/downloads/`.
+const APK: &str = "pact-android.apk";
+
+#[derive(uniffi::Record)]
+pub struct ReadyUpdate {
+    pub build: u64,
+    /// The checked APK, in the app's private files.
+    pub apk: String,
 }
 
 impl PactAgent {
@@ -191,4 +220,10 @@ pub fn status(dir: String) -> String {
 #[uniffi::export]
 pub fn version() -> String {
     pact_agent::VERSION.to_owned()
+}
+
+/// The build number CI gave this program; 0 for local builds.
+#[uniffi::export]
+pub fn build_number() -> u64 {
+    pact_agent::update::build()
 }

@@ -11,6 +11,7 @@ use crate::schedule::{Config, ConfigError};
 // message can never be replayed as another.
 const CONFIG_CONTEXT: &[u8] = b"pact-config-v1\0";
 const REMOVAL_CONTEXT: &[u8] = b"pact-removal-v1\0";
+const RELEASE_CONTEXT: &[u8] = b"pact-release-v1\0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignedError {
@@ -97,6 +98,45 @@ pub fn verify_removal(key: &VerifyingKey, text: &str, now_unix: i64) -> Result<(
         return Err(SignedError::Expired);
     }
     Ok(())
+}
+
+/// A build of the device programs, as CI publishes it: devices update to it
+/// only if it's signed by the release key built into them, and newer than
+/// their own build.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    /// Counts up with every CI build, so an older release is never taken.
+    pub build: u64,
+    pub commit: String,
+    pub files: Vec<ReleaseFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseFile {
+    /// The file's name under the server's `/downloads/`.
+    pub name: String,
+    pub size: u64,
+    /// SHA-256 of the file, in lowercase hex.
+    pub sha256: String,
+}
+
+impl Release {
+    pub fn file(&self, name: &str) -> Option<&ReleaseFile> {
+        self.files.iter().find(|file| file.name == name)
+    }
+}
+
+pub fn sign_release(key: &SigningKey, release: &Release) -> Result<String, SignedError> {
+    let payload =
+        serde_json::to_string(release).map_err(|e| SignedError::Malformed(e.to_string()))?;
+    sign(key, RELEASE_CONTEXT, payload)
+}
+
+pub fn verify_release(key: &VerifyingKey, text: &str) -> Result<Release, SignedError> {
+    let payload = verify(key, RELEASE_CONTEXT, text)?;
+    serde_json::from_str(&payload).map_err(|e| SignedError::Malformed(e.to_string()))
 }
 
 pub fn generate_key() -> Result<SigningKey, SignedError> {
@@ -187,6 +227,33 @@ mod tests {
             sign_config(&key, &config(0)),
             Err(SignedError::InvalidConfig(ConfigError::VersionZero))
         ));
+    }
+
+    #[test]
+    fn releases_are_checked_and_not_mistaken_for_configs() {
+        let key = generate_key().unwrap();
+        let release = Release {
+            build: 42,
+            commit: "abc".into(),
+            files: vec![ReleaseFile {
+                name: "pact-android.apk".into(),
+                size: 3,
+                sha256: "00".into(),
+            }],
+        };
+        let text = sign_release(&key, &release).unwrap();
+        assert_eq!(
+            verify_release(&key.verifying_key(), &text).unwrap(),
+            release
+        );
+        let other = generate_key().unwrap();
+        assert!(matches!(
+            verify_release(&other.verifying_key(), &text),
+            Err(SignedError::BadSignature)
+        ));
+        let config = sign_config(&key, &config(1)).unwrap();
+        assert!(verify_release(&key.verifying_key(), &config).is_err());
+        assert!(verify_config(&key.verifying_key(), &text).is_err());
     }
 
     #[test]

@@ -24,12 +24,13 @@ object Messages {
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    fun show(context: Context, text: String, label: String?, url: String?) {
+    /** Tapping opens `url`, or else Pact's screen, with `action` if given. */
+    fun show(context: Context, text: String, label: String?, url: String?, action: String? = null) {
         val id = next.getAndIncrement()
         val open = if (url != null) {
             Intent(Intent.ACTION_VIEW, Uri.parse(url))
         } else {
-            Intent(context, MainActivity::class.java)
+            Intent(context, MainActivity::class.java).setAction(action)
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pending = PendingIntent.getActivity(
             context,

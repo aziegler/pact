@@ -97,14 +97,27 @@ mod imp {
         std::panic::set_hook(Box::new(|info| log(&format!("crashed: {info}"))));
         // SAFETY: the name is a valid static string; the handle is kept for
         // the life of the process, since it marks that one is running.
-        unsafe {
-            if CreateMutexW(None, true, w!("Local\\PactUser")).is_ok()
-                && GetLastError() == ERROR_ALREADY_EXISTS
-            {
+        // Started by an update: the old copy is still ending, so wait for it.
+        let replacing = std::env::args().any(|arg| arg == REPLACING);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let handle = unsafe { CreateMutexW(None, true, w!("Local\\PactUser")) };
+            let taken = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+            if handle.is_ok() && taken {
+                break;
+            }
+            if let Ok(handle) = handle {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(handle);
+                }
+            }
+            if !replacing || Instant::now() >= deadline {
                 log("already running in this session: this copy ends");
                 return;
             }
+            thread::sleep(Duration::from_millis(500));
         }
+        let _ = fs::remove_file(old_copy());
         let key = match public_key() {
             Ok(key) => key,
             Err(error) => {
@@ -113,11 +126,28 @@ mod imp {
             }
         };
         thread::spawn(move || {
-            let mut agent = Agent::start(User, paths, key, Options::default());
+            let options = Options {
+                update_files: vec![user::USER_EXE],
+                ..Options::default()
+            };
+            let mut agent = Agent::start(User, paths, key, options);
             let mut startup_checked: Option<Instant> = None;
             loop {
                 let started = Instant::now();
                 agent.tick();
+                if let Some(update) = agent.take_update() {
+                    match install_update(&update) {
+                        Ok(()) => {
+                            agent
+                                .stop(&format!("updating to build {}", update.release.build), true);
+                            std::process::exit(0);
+                        }
+                        Err(error) => {
+                            log(&format!("could not install the update: {error}"));
+                            agent.update_failed(&error);
+                        }
+                    }
+                }
                 if startup_checked.is_none_or(|at| at.elapsed() >= STARTUP_CHECK) {
                     startup_checked = Some(Instant::now());
                     check_startup(&mut agent);
@@ -150,6 +180,36 @@ mod imp {
             }
         });
         run_window();
+    }
+
+    /// Given to the new copy an update starts.
+    const REPLACING: &str = "--replacing";
+
+    fn old_copy() -> std::path::PathBuf {
+        user::program_dir().join(format!("{}.old", user::USER_EXE))
+    }
+
+    /// Swaps in a downloaded build and starts it; this copy then ends.
+    /// Windows lets a running program's file be renamed, not replaced.
+    fn install_update(update: &pact_agent::Update) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !exe.parent().is_some_and(|dir| dir.eq(&user::program_dir())) {
+            return Err("this copy isn't the installed one".into());
+        }
+        let old = old_copy();
+        let _ = fs::remove_file(&old);
+        fs::rename(&exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?;
+        if let Err(error) = fs::copy(update.file(user::USER_EXE), &exe) {
+            let _ = fs::rename(&old, &exe);
+            return Err(format!("{}: {error}", exe.display()));
+        }
+        user::unblock(&exe);
+        if let Err(error) = std::process::Command::new(&exe).arg(REPLACING).spawn() {
+            let _ = fs::remove_file(&exe);
+            let _ = fs::rename(&old, &exe);
+            return Err(format!("could not start the new copy: {error}"));
+        }
+        Ok(())
     }
 
     /// Puts Pact back in startup if it was removed or turned off there, and

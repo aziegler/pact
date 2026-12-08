@@ -2719,6 +2719,7 @@ dependencies = [
  "chrono",
  "pact-core",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -2731,6 +2732,7 @@ dependencies = [
  "pact-server",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
  "ureq",
 ]

@@ -15,6 +15,11 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
 fi
 
 PACT_PUBLIC_KEY="$(tr -d '[:space:]' < keys/pact.pub)"
+# With the release key, the programs update themselves to newer signed builds.
+if [[ -z "${PACT_RELEASE_KEY:-}" && -f keys/release/pact.pub ]]; then
+    PACT_RELEASE_KEY="$(tr -d '[:space:]' < keys/release/pact.pub)"
+    export PACT_RELEASE_KEY
+fi
 export PACT_PUBLIC_KEY
 target=x86_64-pc-windows-gnu
 cargo build --release -p pact-windows --target "$target"

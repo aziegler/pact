@@ -15,7 +15,9 @@ android {
         applicationId = "app.pact"
         minSdk = 28
         targetSdk = 35
-        versionCode = (System.getenv("PACT_VERSION_CODE") ?: "1").toInt()
+        // CI's build number, also built into the Rust part: each build
+        // installs over the one before.
+        versionCode = maxOf((System.getenv("PACT_BUILD") ?: "1").toInt(), 1)
         versionName = System.getenv("PACT_COMMIT")?.take(7) ?: "dev"
         // Only the processors the Rust library is built for.
         ndk {

@@ -1327,8 +1327,27 @@ async fn devices_follow_their_persons_rules_and_share_only_their_budgets() {
     let moved = verify_config(&t.public, &body.to_string()).unwrap();
     assert_eq!(moved.version, 3);
     assert_eq!(moved.limits.groups[0].daily_minutes, 60);
-    let answer = report(his_phone, 60).await;
+    let answer = report(his_phone.clone(), 60).await;
     assert!(answer["others"]["seconds"]["Games"].is_null(), "{answer}");
+
+    // Devices update themselves unless held at their build.
+    assert_eq!(answer["updates"], true);
+    let phone_id = devices[2]["id"].as_i64().unwrap();
+    let (status, _, _) = t
+        .call(
+            "PUT",
+            &format!("/api/devices/{phone_id}"),
+            Some(&parent),
+            Some(json!({"auto_update": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let answer = report(his_phone, 60).await;
+    assert_eq!(answer["updates"], false);
+    let (_, devices, _) = t.call("GET", "/api/devices", Some(&parent), None).await;
+    assert_eq!(devices[2]["auto_update"], false);
+    assert_eq!(devices[1]["auto_update"], true);
+    assert_eq!(devices[2]["user"], "him", "the owner is unchanged");
 }
 
 #[tokio::test]

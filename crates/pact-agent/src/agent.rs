@@ -19,6 +19,7 @@ use crate::platform::{Link, Platform, Process};
 use crate::state::State;
 use crate::store::{ConfigStore, Offer};
 use crate::sync::{self, DayUsage, Job, Report, ReportEvent, Server, Settings, Worker};
+use crate::update::{Update, Updater};
 
 /// A longer gap between ticks means the device slept or the agent stalled,
 /// and that time isn't counted.
@@ -40,6 +41,11 @@ pub struct Options {
     pub settings_every: Duration,
     /// Also print log lines, when running in a terminal.
     pub echo: bool,
+    /// The files under the server's `/downloads/` that make up this
+    /// platform's programs. None: it doesn't update itself.
+    pub update_files: Vec<&'static str>,
+    /// The key release lists must be signed with; the built-in one by default.
+    pub release_key: Option<VerifyingKey>,
 }
 
 impl Default for Options {
@@ -49,6 +55,8 @@ impl Default for Options {
             sync_every: Duration::from_secs(60),
             settings_every: Duration::from_secs(10),
             echo: false,
+            update_files: Vec::new(),
+            release_key: crate::update::release_key(),
         }
     }
 }
@@ -74,6 +82,9 @@ pub struct Agent<P: Platform> {
     last_tick: Instant,
     last_save: Instant,
     close_notices: HashMap<String, Instant>,
+    updater: Option<Updater>,
+    /// Downloaded and checked, for the platform to install.
+    update: Option<Update>,
 }
 
 impl<P: Platform> Agent<P> {
@@ -84,8 +95,15 @@ impl<P: Platform> Agent<P> {
         let limits = store.config().map(|c| c.limits.clone()).unwrap_or_default();
         let today = limits.day_of(now.naive_local());
         let (state, unreadable) = State::load(&paths.state(), today);
+        let updater = Updater::new(
+            options.release_key,
+            &options.update_files,
+            paths.dir.join("update"),
+        );
 
         let mut agent = Agent {
+            updater,
+            update: None,
             platform,
             paths,
             options,
@@ -288,6 +306,47 @@ impl<P: Platform> Agent<P> {
             .is_none_or(|last| at.saturating_duration_since(last) >= self.options.sync_every)
         {
             self.start_sync(unix, at);
+        }
+        self.check_for_update(unix, at);
+    }
+
+    fn check_for_update(&mut self, unix: i64, at: Instant) {
+        let Some(updater) = &mut self.updater else {
+            return;
+        };
+        let server = self.server.as_ref().map(Server::base);
+        if self.state.updates != Some(false) {
+            updater.poll(server, at);
+        }
+        match updater.finished() {
+            Some(Ok(Some(update))) => {
+                let commit: String = update.release.commit.chars().take(7).collect();
+                self.event(
+                    unix,
+                    &format!(
+                        "downloaded build {} ({commit}): installing",
+                        update.release.build
+                    ),
+                );
+                self.update = Some(update);
+            }
+            Some(Err(error)) => self.log(&format!("update check failed: {error}")),
+            Some(Ok(None)) | None => {}
+        }
+    }
+
+    /// A newer build, downloaded and checked, once. The platform installs
+    /// it, calling [`Agent::update_failed`] if it can't.
+    pub fn take_update(&mut self) -> Option<Update> {
+        self.update.take()
+    }
+
+    /// Reports a failed install; the check runs again in a minute.
+    pub fn update_failed(&mut self, error: &str) {
+        let unix = Utc::now().timestamp();
+        self.problem(unix, &format!("couldn't install the update: {error}"));
+        if let Some(updater) = &mut self.updater {
+            updater.retry_soon(Instant::now());
         }
     }
 
@@ -586,6 +645,9 @@ impl<P: Platform> Agent<P> {
     }
 
     fn take_answer(&mut self, answer: sync::Answer) {
+        if answer.updates.is_some() {
+            self.state.updates = answer.updates;
+        }
         if answer.more_time.is_some() {
             self.state.more_time = answer.more_time;
         }

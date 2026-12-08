@@ -7,15 +7,18 @@ use std::io::Write;
 use std::path::Path;
 
 use pact_core::{
-    Config, generate_key, public_key_to_text, sign_config, sign_removal, signing_key_from_text,
-    signing_key_to_text,
+    Config, Release, ReleaseFile, generate_key, public_key_to_text, sign_config, sign_release,
+    sign_removal, signing_key_from_text, signing_key_to_text,
 };
+use sha2::{Digest, Sha256};
 
 const USAGE: &str = "\
 usage:
   pact-admin keygen <dir>                       create <dir>/pact.key and <dir>/pact.pub
   pact-admin sign <key> <config.json> <out>     sign a config for the PC
-  pact-admin removal <key> <hours> <out>        sign a removal token valid for <hours>";
+  pact-admin removal <key> <hours> <out>        sign a removal token valid for <hours>
+  pact-admin release <key> <build> <commit> <out> <file>...
+                                                sign the list of a build's device programs";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +27,9 @@ fn main() {
         ["keygen", dir] => keygen(Path::new(dir)),
         ["sign", key, config, out] => sign(Path::new(key), Path::new(config), Path::new(out)),
         ["removal", key, hours, out] => removal(Path::new(key), hours, Path::new(out)),
+        ["release", key, build, commit, out, files @ ..] if !files.is_empty() => {
+            release(Path::new(key), build, commit, Path::new(out), files)
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
@@ -64,6 +70,48 @@ fn keygen(dir: &Path) -> Result<(), Box<dyn Error>> {
         key_path.display()
     );
     println!("public key:  {}", pub_path.display());
+    Ok(())
+}
+
+fn release(
+    key: &Path,
+    build: &str,
+    commit: &str,
+    out: &Path,
+    files: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let key = read_key(key)?;
+    let build: u64 = build
+        .parse()
+        .map_err(|_| format!("not a build number: {build}"))?;
+    let mut listed = Vec::new();
+    for file in files {
+        let path = Path::new(file);
+        let bytes = fs::read(path).map_err(|e| format!("{file}: {e}"))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{file}: no file name"))?;
+        listed.push(ReleaseFile {
+            name: name.to_owned(),
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        });
+    }
+    let release = Release {
+        build,
+        commit: commit.to_owned(),
+        files: listed,
+    };
+    fs::write(out, sign_release(&key, &release)?)?;
+    println!(
+        "signed build {build} ({} files) to {}",
+        files.len(),
+        out.display()
+    );
     Ok(())
 }
 

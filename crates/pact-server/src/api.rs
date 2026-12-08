@@ -746,7 +746,7 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
     let mut statement = db.prepare(
         "SELECT d.id, d.name, d.revoked, d.created_at, d.last_seen, d.config_version,
                 d.clock_offset, d.pair_expires, d.user_id, u.name, d.program_version,
-                d.program_os
+                d.program_os, d.auto_update
          FROM devices d LEFT JOIN users u ON u.id = d.user_id ORDER BY d.id",
     )?;
     let rows = statement
@@ -764,6 +764,7 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
                 "user": row.get::<_, Option<String>>(9)?,
                 "program_version": row.get::<_, Option<String>>(10)?,
                 "program_os": row.get::<_, Option<String>>(11)?,
+                "auto_update": row.get::<_, bool>(12)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -773,10 +774,12 @@ async fn list_devices(State(state): State<Shared>, _: User) -> ApiResult<Json<Ve
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MoveDevice {
-    user: i64,
+    user: Option<i64>,
+    auto_update: Option<bool>,
 }
 
-/// Gives a device to another person. Their rules are signed again as a new
+/// Turns automatic updates on or off for a device, and/or gives it to
+/// another person. Their rules are signed again as a new
 /// version, so the device takes them at its next check: versions count
 /// across people, and a device only takes newer ones.
 async fn move_device(
@@ -787,7 +790,20 @@ async fn move_device(
 ) -> ApiResult<StatusCode> {
     let mut db = state.db();
     let transaction = db.transaction()?;
-    if !db::user_exists(&transaction, body.user)? {
+    if let Some(on) = body.auto_update {
+        let changed = transaction.execute(
+            "UPDATE devices SET auto_update = ?1 WHERE id = ?2",
+            params![on, id],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::NotFound);
+        }
+    }
+    let Some(user) = body.user else {
+        transaction.commit()?;
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if !db::user_exists(&transaction, user)? {
         return Err(ApiError::BadRequest("no such person".into()));
     }
     let current: Option<i64> = transaction
@@ -796,15 +812,15 @@ async fn move_device(
         })
         .optional()?
         .ok_or(ApiError::NotFound)?;
-    if current == Some(body.user) {
+    if current == Some(user) {
         return Ok(StatusCode::NO_CONTENT);
     }
     transaction.execute(
         "UPDATE devices SET user_id = ?1 WHERE id = ?2",
-        params![body.user, id],
+        params![user, id],
     )?;
     // Someone without rules gets empty ones: no night windows, no limits.
-    let rules = match db::latest_config(&transaction, body.user)? {
+    let rules = match db::latest_config(&transaction, user)? {
         Some((_, text, _)) => Rules::from(parse_config(&text)?),
         None => Rules {
             night: pact_core::Schedule {
@@ -816,14 +832,7 @@ async fn move_device(
             limits: pact_core::Limits::default(),
         },
     };
-    apply_rules(
-        &transaction,
-        state.key(),
-        body.user,
-        rules,
-        approver.id,
-        None,
-    )?;
+    apply_rules(&transaction, state.key(), user, rules, approver.id, None)?;
     transaction.commit()?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1217,6 +1226,11 @@ async fn device_report(
         .max()
         .unwrap_or_else(|| chrono::Utc::now().date_naive());
     let more_time = can_take_time(&transaction, device.owner, day)?;
+    let updates: bool = transaction.query_row(
+        "SELECT auto_update FROM devices WHERE id = ?1",
+        [device.id],
+        |row| row.get(0),
+    )?;
 
     transaction.commit()?;
     for (topic, message) in report_notifications(&device, &notable, server_time) {
@@ -1230,6 +1244,7 @@ async fn device_report(
         "others": others,
         "extra": extra,
         "more_time": more_time,
+        "updates": updates,
     })))
 }
 

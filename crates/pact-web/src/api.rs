@@ -183,6 +183,13 @@ pub struct Device {
     pub program_version: Option<String>,
     #[serde(default)]
     pub program_os: Option<String>,
+    /// Whether it updates itself to newer builds.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Time in one program, on one device and day.

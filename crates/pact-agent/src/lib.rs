@@ -12,6 +12,7 @@ pub mod state;
 pub mod status;
 pub mod store;
 pub mod sync;
+pub mod update;
 
 pub use agent::{Agent, Options};
 
@@ -25,3 +26,4 @@ pub use platform::{Link, Platform, Process, Sample};
 pub use state::State;
 pub use status::status_text;
 pub use sync::Settings;
+pub use update::Update;
