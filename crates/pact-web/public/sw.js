@@ -15,6 +15,9 @@ self.addEventListener("push", (event) => {
     self.registration.showNotification(message.title, {
       body: message.body,
       tag: message.tag || undefined,
+      // A newer message with the same tag replaces the older one; without
+      // this, it would do so silently.
+      renotify: Boolean(message.tag),
       icon: "/icon-192.png",
       badge: "/badge-96.png",
       data: { url: message.url || "/", action: message.action?.url },

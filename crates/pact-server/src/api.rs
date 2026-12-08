@@ -1693,7 +1693,9 @@ async fn test_push(
             title: "Pact".into(),
             body: "Notifications work here.".into(),
             url: "/account".into(),
-            tag: "test".into(),
+            // Each test pops up on its own, even if an earlier one is still
+            // in the notification centre.
+            tag: format!("test-{}", now()),
             action: None,
         },
     );
