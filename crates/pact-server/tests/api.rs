@@ -1426,6 +1426,44 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert_eq!(list[0]["by"], "parent");
     assert_eq!(list[0]["note"], "homework done");
+
+    // Taking time away: only approvers, not night mode.
+    let (status, _, _) = give(
+        him.clone(),
+        json!({"day": day, "group": "Games", "minutes": -15}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "he can't take time away");
+    let (status, _, _) = give(
+        parent.clone(),
+        json!({"user": 2, "day": day, "group": pact_core::NIGHT_DELAY, "minutes": -30}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (group, minutes) in [("Games", -60), ("Video", -15)] {
+        let (status, _, _) = give(
+            parent.clone(),
+            json!({"user": 2, "day": day, "group": group, "minutes": minutes}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, answer, _) = t
+        .call(
+            "POST",
+            "/api/device/report",
+            Some(&pc),
+            Some(json!({
+                "device_time": chrono::Utc::now().timestamp(),
+                "usage": [{"day": day, "seconds": {"Games": 60}}],
+                "events": [],
+            })),
+        )
+        .await;
+    // 45 given, 60 taken: 15 less, and nothing extra.
+    assert_eq!(answer["extra"]["seconds"]["Games"], 0, "{answer}");
+    assert_eq!(answer["less"]["seconds"]["Games"], 15 * 60, "{answer}");
+    assert_eq!(answer["less"]["seconds"]["Video"], 15 * 60, "{answer}");
 }
 
 #[tokio::test]

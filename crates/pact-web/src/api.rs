@@ -137,7 +137,8 @@ pub struct Extension {
     pub user_id: i64,
     pub day: String,
     pub group: String,
-    pub minutes: u32,
+    /// Negative when time was taken away.
+    pub minutes: i32,
     pub note: String,
     pub by: String,
     pub created_at: i64,

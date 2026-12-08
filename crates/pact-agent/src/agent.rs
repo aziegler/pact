@@ -703,6 +703,19 @@ impl<P: Platform> Agent<P> {
             }
             self.state.ledger.set_extra(extra.seconds);
         }
+        if let Some(less) = answer.less
+            && less.day == self.state.ledger.day
+        {
+            for (group, &seconds) in &less.seconds {
+                if seconds > self.state.ledger.less(group) {
+                    let minutes = (seconds - self.state.ledger.less(group)) / 60;
+                    let text = format!("{group}: {minutes} minutes less today.");
+                    self.log(&text);
+                    self.platform.notify(&text);
+                }
+            }
+            self.state.ledger.set_less(less.seconds);
+        }
     }
 
     fn save(&mut self, unix: i64) {

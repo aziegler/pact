@@ -71,7 +71,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
         Some(Ok(data)) => data.clone(),
     };
     let used = totals(&rows);
-    let mut extra: BTreeMap<String, u32> = BTreeMap::new();
+    let mut extra: BTreeMap<String, i32> = BTreeMap::new();
     for e in &extensions {
         *extra.entry(e.group.clone()).or_default() += e.minutes;
     }
@@ -79,7 +79,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
     let has_night = config
         .as_ref()
         .is_some_and(|c| !c.rules.night.windows.is_empty());
-    let night_delay = extra.get(NIGHT_DELAY).copied().unwrap_or(0);
+    let night_delay = extra.get(NIGHT_DELAY).copied().unwrap_or(0).max(0) as u32;
     let items = today_items(&limits, &used);
     let whose = if user == use_me().id {
         "your".to_owned()
@@ -99,7 +99,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                     key: "{name}",
                     name: name.clone(),
                     seconds,
-                    limit: limit.map(|l| l + extra.get(&name).copied().unwrap_or(0)),
+                    limit: limit.map(|l| (l as i32 + extra.get(&name).copied().unwrap_or(0)).max(0) as u32),
                     extra: extra.get(&name).copied().unwrap_or(0),
                 }
                 if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
@@ -107,6 +107,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                         user,
                         day: today.to_string(),
                         open: focus.as_deref() == Some(name.as_str()),
+                        approver,
                         group: name,
                         left: allowance.as_ref().map(|a| a.left_minutes),
                         on_given: move |_| data.restart(),
@@ -131,6 +132,7 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                         user,
                         day: today.to_string(),
                         open: focus.as_deref() == Some(NIGHT_DELAY),
+                        approver: false,
                         group: NIGHT_DELAY.to_owned(),
                         left: allowance.as_ref().map(|a| a.left_minutes),
                         on_given: move |_| data.restart(),
@@ -146,7 +148,11 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                 ul { class: "plain small muted",
                     for e in extensions {
                         li { key: "{e.id}",
-                            "+{e.minutes} min {e.group}, by {e.by} at {when(e.created_at)}"
+                            if e.minutes < 0 {
+                                "−{-e.minutes} min {e.group}, by {e.by} at {when(e.created_at)}"
+                            } else {
+                                "+{e.minutes} min {e.group}, by {e.by} at {when(e.created_at)}"
+                            }
                             if !e.note.is_empty() { ": “{e.note}”" }
                         }
                     }
@@ -157,13 +163,15 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
 }
 
 /// Buttons giving more time today, with an optional note. `left` is what a
-/// member may still take today; approvers have no limit.
+/// member may still take today; approvers have no limit, and can also take
+/// time away (`approver`).
 #[component]
 fn MoreTime(
     user: i64,
     day: String,
     group: String,
     open: bool,
+    #[props(default)] approver: bool,
     left: Option<u32>,
     on_given: EventHandler<()>,
 ) -> Element {
@@ -173,6 +181,8 @@ fn MoreTime(
     let mut busy = use_signal(|| false);
     let label = if group == NIGHT_DELAY {
         "Later tonight…"
+    } else if approver {
+        "More or less time…"
     } else {
         "More time…"
     };
@@ -184,7 +194,7 @@ fn MoreTime(
             }
         };
     }
-    let give = move |minutes: u32| {
+    let give = move |minutes: i32| {
         let day = day.clone();
         let group = group.clone();
         async move {
@@ -222,6 +232,10 @@ fn MoreTime(
     {
         choices.push(left);
     }
+    let mut choices: Vec<i32> = choices.into_iter().map(|m| m as i32).collect();
+    if approver && !night {
+        choices.extend([-15, -30, -60]);
+    }
     rsx! {
         div { class: "more-time",
             for minutes in choices {
@@ -232,8 +246,10 @@ fn MoreTime(
                         let give = give.clone();
                         move |_| give(minutes)
                     },
-                    if minutes >= NIGHT_SKIPPED {
+                    if minutes >= NIGHT_SKIPPED as i32 {
                         "Not tonight"
+                    } else if minutes < 0 {
+                        "−{-minutes} min"
                     } else {
                         "+{minutes} min"
                     }
@@ -287,7 +303,7 @@ fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u6
 }
 
 #[component]
-fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra: u32) -> Element {
+fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra: i32) -> Element {
     let (percent, over, of) = match limit {
         Some(0) => (100.0, true, "blocked".to_owned()),
         Some(minutes) => {
@@ -299,6 +315,12 @@ fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra
                     format!(
                         "of {} (+{extra} min today)",
                         duration(u64::from(minutes) * 60)
+                    )
+                } else if extra < 0 {
+                    format!(
+                        "of {} (−{} min today)",
+                        duration(u64::from(minutes) * 60),
+                        -extra
                     )
                 } else {
                     format!("of {}", duration(u64::from(minutes) * 60))

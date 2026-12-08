@@ -1200,20 +1200,31 @@ async fn device_report(
         None => Value::Null,
     };
 
-    let extra = match report.usage.iter().map(|u| u.day).max() {
+    let (extra, less) = match report.usage.iter().map(|u| u.day).max() {
         Some(day) => {
             let mut statement = transaction.prepare(
                 "SELECT grp, SUM(minutes) * 60 FROM extensions
                  WHERE user_id = ?1 AND day = ?2 GROUP BY grp",
             )?;
-            let seconds = statement
+            let net = statement
                 .query_map(params![device.owner, day.to_string()], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })?
                 .collect::<Result<BTreeMap<_, _>, _>>()?;
-            json!({ "day": day, "seconds": seconds })
+            // Time given and taken away apart: devices from before "less"
+            // only read non-negative extra time.
+            let given: BTreeMap<&String, i64> = net.iter().map(|(g, &s)| (g, s.max(0))).collect();
+            let taken: BTreeMap<&String, i64> = net
+                .iter()
+                .filter(|&(_, &s)| s < 0)
+                .map(|(g, &s)| (g, -s))
+                .collect();
+            (
+                json!({ "day": day, "seconds": given }),
+                json!({ "day": day, "seconds": taken }),
+            )
         }
-        None => Value::Null,
+        None => (Value::Null, Value::Null),
     };
 
     // Whether the owner can take more time themselves today, so devices
@@ -1243,6 +1254,7 @@ async fn device_report(
         "owner": device.owner,
         "others": others,
         "extra": extra,
+        "less": less,
         "more_time": more_time,
         "updates": updates,
     })))
@@ -1277,7 +1289,8 @@ struct NewExtension {
     /// the day starts).
     day: NaiveDate,
     group: String,
-    minutes: u32,
+    /// Negative takes time away, for approvers.
+    minutes: i32,
     #[serde(default)]
     note: String,
 }
@@ -1360,15 +1373,24 @@ async fn add_extension(
     user: User,
     Json(body): Json<NewExtension>,
 ) -> ApiResult<Json<Value>> {
-    if body.minutes == 0 || body.minutes > MAX_EXTRA_MINUTES {
+    if body.minutes == 0 || body.minutes.unsigned_abs() > MAX_EXTRA_MINUTES {
         return Err(ApiError::BadRequest(format!(
-            "give between 1 and {MAX_EXTRA_MINUTES} minutes"
+            "give or take between 1 and {MAX_EXTRA_MINUTES} minutes"
         )));
     }
     let owner = body.user.unwrap_or(user.id);
     let group = body.group.trim();
     if group.is_empty() {
         return Err(ApiError::BadRequest("which group?".into()));
+    }
+    let less = body.minutes < 0;
+    if less && group == pact_core::NIGHT_DELAY {
+        return Err(ApiError::BadRequest(
+            "night mode can be moved later, not earlier".into(),
+        ));
+    }
+    if less && user.role != Role::Approver {
+        return Err(ApiError::Forbidden);
     }
     let db = state.db();
     if !db::user_exists(&db, owner)? {
@@ -1386,7 +1408,7 @@ async fn add_extension(
         }
         let (daily, used) = allowance(&db, user.id, body.day)?;
         let left = daily.saturating_sub(used);
-        if body.minutes > left {
+        if body.minutes.unsigned_abs() > left {
             return Err(ApiError::BadRequest(if left == 0 {
                 "no more time left today".into()
             } else {
@@ -1448,6 +1470,8 @@ async fn add_extension(
             Message {
                 title: if group == pact_core::NIGHT_DELAY {
                     format!("Night mode {} minutes later tonight", body.minutes)
+                } else if less {
+                    format!("{} minutes less for {group}", -body.minutes)
                 } else {
                     format!("{} more minutes for {group}", body.minutes)
                 },

@@ -276,6 +276,9 @@ pub struct Ledger {
     /// Extra seconds granted for this day, per group ("more time").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, u64>,
+    /// Seconds taken away for this day, per group ("less time").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub less: BTreeMap<String, u64>,
     /// Seconds per program on this device: the one in use, and those of
     /// groups counted whenever open.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -310,6 +313,7 @@ impl Ledger {
             seconds: BTreeMap::new(),
             others: BTreeMap::new(),
             extra: BTreeMap::new(),
+            less: BTreeMap::new(),
             apps: BTreeMap::new(),
             warned: BTreeMap::new(),
             announced: BTreeSet::new(),
@@ -422,6 +426,22 @@ impl Ledger {
         self.extra = extra;
     }
 
+    /// Seconds taken away today for `group`.
+    pub fn less(&self, group: &str) -> u64 {
+        self.less.get(group).copied().unwrap_or(0)
+    }
+
+    /// Takes the time taken away today. Less time can bring the limit
+    /// closer: warnings and the limit are given again from there.
+    pub fn set_less(&mut self, less: BTreeMap<String, u64>) {
+        for (group, &seconds) in &less {
+            if seconds > self.less(group) {
+                self.warned.remove(group);
+            }
+        }
+        self.less = less;
+    }
+
     /// This device's time only.
     pub fn own(&self, group: &str) -> u64 {
         self.seconds.get(group).copied().unwrap_or(0)
@@ -435,11 +455,17 @@ impl Ledger {
             let used = self.used(&group.name);
             let in_use = active.contains(&group.name);
             let extra = self.extra(&group.name);
-            let limit = group.limit_seconds() + extra;
+            let less = self.less(&group.name);
+            // Today's limit, with time given and taken away.
+            let limit = (group.limit_seconds() + extra).saturating_sub(less);
             // Time to finish comes once, after the daily limit, and counts as
             // used. More time extends the day from the limit: it doesn't add
             // another time to finish, and never ends sooner than the first.
-            let close = group.close_seconds().max(limit);
+            // Less time brings both closer.
+            let close = group
+                .close_seconds()
+                .saturating_sub(less.saturating_sub(extra))
+                .max(limit);
 
             if used >= limit {
                 if in_use && self.announced.insert(group.name.clone()) {
@@ -869,6 +895,53 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(5));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+    }
+
+    #[test]
+    fn less_time_brings_the_limit_and_the_time_to_finish_closer() {
+        // 30 minutes, then 10 to finish; 15 taken away today.
+        let limits = limits(vec![group("Games", 30, 10)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(10));
+        ledger.set_less([("Games".to_owned(), minutes(15))].into());
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(
+            review.notices,
+            vec![Notice::Warning {
+                group: "Games".into(),
+                minutes_left: 5
+            }]
+        );
+        ledger.add("Games", minutes(5));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(
+            review.notices,
+            vec![Notice::LimitReached {
+                group: "Games".into(),
+                grace_minutes: 10
+            }]
+        );
+        ledger.add("Games", minutes(10));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+    }
+
+    #[test]
+    fn more_and_less_time_add_up() {
+        let limits = limits(vec![group("Games", 30, 0)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.set_extra([("Games".to_owned(), minutes(30))].into());
+        ledger.set_less([("Games".to_owned(), minutes(15))].into());
+        ledger.add("Games", minutes(44));
+        assert!(
+            ledger
+                .review(&limits, &active(&["Games"]))
+                .closed
+                .is_empty()
+        );
+        ledger.add("Games", minutes(1));
         let review = ledger.review(&limits, &active(&["Games"]));
         assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
