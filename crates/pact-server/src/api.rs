@@ -1023,6 +1023,10 @@ pub struct DayUsage {
     /// Per program. Optional, for agents from before it existed.
     #[serde(default)]
     pub apps: BTreeMap<String, u64>,
+    /// How often the device recounted the day under new rules: totals can
+    /// then move from one group to another, and go down.
+    #[serde(default)]
+    pub recounts: u32,
 }
 
 #[derive(Deserialize)]
@@ -1100,8 +1104,9 @@ async fn device_report(
         )?;
     }
 
-    // Usage only goes up within a day. A lower number means the device lost
-    // or reset its count, which is worth knowing; the higher one is kept.
+    // Usage only goes up within a day, unless the device recounted it under
+    // new rules. Otherwise a lower number means the device lost or reset its
+    // count, which is worth knowing; the higher one is kept.
     for day in &report.usage {
         let day_text = day.day.to_string();
         for (group, &seconds) in &day.seconds {
@@ -1115,6 +1120,7 @@ async fn device_report(
             let seconds = seconds.min(24 * 3600) as i64;
             if let Some(stored) = stored
                 && seconds < stored
+                && day.recounts == 0
             {
                 let message = format!(
                     "{group} on {day_text} went down from {} to {} minutes",

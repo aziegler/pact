@@ -32,6 +32,14 @@ pub struct DayUsage {
     pub day: NaiveDate,
     pub seconds: BTreeMap<String, u64>,
     pub apps: BTreeMap<String, u64>,
+    /// Recounted under new rules that day: totals may have gone down.
+    /// Left out when zero, for servers from before it existed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub recounts: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -364,6 +372,7 @@ mod tests {
                 day: NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
                 seconds: BTreeMap::from([("Games".to_owned(), 60)]),
                 apps: BTreeMap::from([("game".to_owned(), 60)]),
+                recounts: 0,
             }],
             events: vec![
                 ReportEvent {

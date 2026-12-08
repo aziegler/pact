@@ -1,0 +1,22 @@
+[package]
+name = "pact-android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "pact_android"
+
+[[bin]]
+# Generates the Kotlin bindings from the built library.
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+pact-agent = { path = "../pact-agent" }
+pact-core = { path = "../pact-core" }
+serde_json = "1"
+thiserror = "2"
+uniffi = { version = "0.28", features = ["cli"] }

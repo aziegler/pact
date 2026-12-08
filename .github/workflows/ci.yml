@@ -8,6 +8,9 @@
 #                                Also built into the programs as their server
 #   variable DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan <host>`
 #   secret   DEPLOY_SSH_KEY      private key of the VPS's deploy user
+#   secret   PACT_ANDROID_KEYSTORE           keys/pact-android.jks, base64:
+#                                            the Android app is built with it
+#   secret   PACT_ANDROID_KEYSTORE_PASSWORD  keys/pact-android.password
 name: CI
 
 on:
@@ -45,6 +48,7 @@ jobs:
       PACT_PUBLIC_KEY: ${{ vars.PACT_PUBLIC_KEY }}
       PACT_SERVER: ${{ vars.DEPLOY_HOST && format('https://{0}', vars.DEPLOY_HOST) || '' }}
       PACT_COMMIT: ${{ github.sha }}
+      PACT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PACT_ANDROID_KEYSTORE_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
       - name: Rust, as pinned in rust-toolchain.toml
@@ -75,6 +79,20 @@ jobs:
           mkdir -p out/devices
           cp target/x86_64-pc-windows-gnu/release/pact-{service,helper,setup,user}.exe out/devices/
           cp target/x86_64-unknown-linux-musl/release/pact-linux out/devices/
+      - name: Android app
+        if: env.PACT_PUBLIC_KEY != '' && env.PACT_ANDROID_KEYSTORE_PASSWORD != ''
+        env:
+          KEYSTORE: ${{ secrets.PACT_ANDROID_KEYSTORE }}
+          # Each build installs over the previous one.
+          PACT_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          cargo install --locked cargo-ndk@4.1.2
+          mkdir -p keys
+          echo "$KEYSTORE" | base64 --decode > keys/pact-android.jks
+          echo "$PACT_PUBLIC_KEY" > keys/pact.pub
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          bash scripts/build-android.sh
+          cp dist/pact-android.apk out/devices/
       - uses: actions/upload-artifact@v7
         if: env.PACT_PUBLIC_KEY != ''
         with:
@@ -92,9 +110,13 @@ jobs:
             mkdir -p "$downloads"
             (cd out/devices && zip -q -j "$OLDPWD/$downloads/pact-windows.zip" pact-setup.exe pact-service.exe pact-helper.exe pact-user.exe)
             cp out/devices/pact-linux "$downloads/"
-            printf '{"commit":"%s","files":[{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}]}\n' \
-              "$PACT_COMMIT" "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")" \
-              > "$downloads/downloads.json"
+            files=$(printf '{"name":"pact-windows.zip","platform":"windows","size":%s},{"name":"pact-linux","platform":"linux","size":%s}' \
+              "$(stat -c %s "$downloads/pact-windows.zip")" "$(stat -c %s "$downloads/pact-linux")")
+            if [[ -f out/devices/pact-android.apk ]]; then
+              cp out/devices/pact-android.apk "$downloads/"
+              files+=$(printf ',{"name":"pact-android.apk","platform":"android","size":%s}' "$(stat -c %s "$downloads/pact-android.apk")")
+            fi
+            printf '{"commit":"%s","files":[%s]}\n' "$PACT_COMMIT" "$files" > "$downloads/downloads.json"
           fi
           tar -czf out/pact-server.tar.gz -C out/server .
       - uses: actions/upload-artifact@v7

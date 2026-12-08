@@ -493,12 +493,14 @@ impl<P: Platform> Agent<P> {
                 day: ledger.day,
                 seconds: ledger.seconds.clone(),
                 apps: ledger.apps.clone(),
+                recounts: ledger.recounts,
             })
             .collect();
         usage.push(DayUsage {
             day: self.state.ledger.day,
             seconds: self.state.ledger.seconds.clone(),
             apps: self.state.ledger.apps.clone(),
+            recounts: self.state.ledger.recounts,
         });
         let mut events: Vec<ReportEvent> = self
             .state

@@ -168,7 +168,8 @@ fn ProgramVersion(device: Device, downloads: Option<Downloads>) -> Element {
         let title = if latest.is_some() { "up to date" } else { "" };
         return rsx! { span { class: "muted small", title: "{title}", "{label}" } };
     }
-    let windows = os.as_deref() != Some("linux");
+    let windows = !matches!(os.as_deref(), Some("linux" | "android"));
+    let android = os.as_deref() == Some("android");
     rsx! {
         span { class: "chip warn", "{label}: update available" }
         button { class: "link", onclick: move |_| open.toggle(),
@@ -191,6 +192,11 @@ fn ProgramVersion(device: Device, downloads: Option<Downloads>) -> Element {
                     }
                     p { class: "muted small",
                         "From a terminal: pact-setup update (as administrator), or pact-setup update --user."
+                    }
+                } else if android {
+                    ol {
+                        li { "Open the link on the phone, and open the downloaded file." }
+                        li { "Tap Update. The pairing, rules and usage stay." }
                     }
                 } else {
                     ol {
@@ -260,6 +266,7 @@ fn PairingCard(
     };
     let windows = file("windows");
     let linux = file("linux");
+    let android = file("android");
     let Code {
         device,
         code: pairing,
@@ -285,7 +292,7 @@ fn PairingCard(
                     }
                 }
                 li {
-                    "Double-click pact-setup.exe. With an administrator's password, accept Windows' prompt: Pact then covers the whole PC and is hard to stop. Without one, choose \"this Windows account only\"."
+                    "From his account, double-click pact-setup.exe and choose: for the whole PC (needs an administrator's password once, hard to stop), or for this Windows account only."
                 }
                 li { "Press Enter to keep the server address, then type the code." }
             }
@@ -301,6 +308,22 @@ fn PairingCard(
                 li {
                     "In a terminal in the desktop:"
                     code { "chmod +x pact-linux && ./pact-linux install {origin} {pairing}" }
+                }
+            }
+            h3 { "Android" }
+            ol {
+                li {
+                    if let Some(name) = &android {
+                        "On the phone, "
+                        a { href: "/downloads/{name}", download: "{name}", "download Pact for Android" }
+                        ", open the file and install it. Allow installing from the browser if Android asks."
+                    } else {
+                        "Install the Pact app, as in the README."
+                    }
+                }
+                li { "Open Pact, keep the server address, type the code and tap Pair." }
+                li {
+                    "Allow notifications, then turn on Pact in Accessibility settings. If the switch is greyed out, the app shows how to allow it."
                 }
             }
             if let Some(secret) = token {

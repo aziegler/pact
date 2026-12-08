@@ -1,0 +1,194 @@
+//! Pact on Android: the shared agent (signed rules, budgets, night mode,
+//! reports) behind a small interface the Kotlin app implements. Kotlin
+//! knows what's on screen and can send someone home or lock the phone; this
+//! decides when.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use pact_agent::{Agent, Link, Options, Paths, Platform, Process, Sample, State, write_atomic};
+use pact_core::public_key_from_text;
+use pact_core::signed_key::VerifyingKey;
+
+uniffi::setup_scaffolding!();
+
+const BUILT_IN_KEY: &str = env!("PACT_BUILT_IN_KEY");
+const BUILT_IN_SERVER: &str = env!("PACT_BUILT_IN_SERVER");
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum PactError {
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for PactError {
+    fn from(message: String) -> Self {
+        PactError::Failed(message)
+    }
+}
+
+/// What the phone shows: the app in front, by package name ("" when
+/// nothing counts, such as the home screen), and how long since the last
+/// touch. The screen being off counts as idle.
+#[derive(uniffi::Record)]
+pub struct Screen {
+    pub app: String,
+    pub idle_seconds: u64,
+}
+
+/// What Kotlin does for the agent.
+#[uniffi::export(callback_interface)]
+pub trait Phone: Send + Sync {
+    fn screen(&self) -> Screen;
+    /// Leaves `app` if it's in front, back to the home screen. Says whether
+    /// it could.
+    fn send_home(&self, app: String) -> bool;
+    /// A message, with a button opening `url` when there is one.
+    fn notify(&self, text: String, label: Option<String>, url: Option<String>);
+    fn lock(&self);
+}
+
+struct Bridge(Box<dyn Phone>);
+
+impl Platform for Bridge {
+    fn samples(&mut self) -> Vec<Sample> {
+        let screen = self.0.screen();
+        vec![Sample {
+            foreground_exe: screen.app,
+            idle_seconds: screen.idle_seconds,
+        }]
+    }
+
+    /// Android doesn't show other apps' processes: the one in front is
+    /// what runs, as far as Pact can tell.
+    fn processes(&mut self) -> Vec<Process> {
+        let app = self.0.screen().app;
+        if app.is_empty() {
+            Vec::new()
+        } else {
+            vec![Process { pid: 0, exe: app }]
+        }
+    }
+
+    fn terminate(&mut self, process: &Process) -> bool {
+        self.0.send_home(process.exe.clone())
+    }
+
+    fn notify(&mut self, text: &str) {
+        self.0.notify(text.to_owned(), None, None);
+    }
+
+    fn notify_with_link(&mut self, text: &str, link: &Link) {
+        self.0.notify(
+            text.to_owned(),
+            Some(link.label.clone()),
+            Some(link.url.clone()),
+        );
+    }
+
+    fn lock(&mut self) {
+        self.0.lock();
+    }
+}
+
+fn public_key() -> Result<VerifyingKey, PactError> {
+    if BUILT_IN_KEY.is_empty() {
+        return Err(PactError::Failed(
+            "built without a public key: set PACT_PUBLIC_KEY or create keys/pact.pub".into(),
+        ));
+    }
+    public_key_from_text(BUILT_IN_KEY)
+        .map_err(|e| PactError::Failed(format!("the built-in public key is invalid: {e}")))
+}
+
+fn paths(dir: &str) -> Paths {
+    Paths::new(PathBuf::from(dir))
+}
+
+/// The agent, run by the app's service: `tick` once a second.
+#[derive(uniffi::Object)]
+pub struct PactAgent {
+    agent: Mutex<Agent<Bridge>>,
+}
+
+#[uniffi::export]
+impl PactAgent {
+    /// Starts from the data in `dir`, the app's private files folder.
+    #[uniffi::constructor]
+    pub fn new(dir: String, phone: Box<dyn Phone>) -> Result<Arc<Self>, PactError> {
+        let key = public_key()?;
+        let paths = paths(&dir);
+        std::fs::create_dir_all(&paths.dir).map_err(|e| PactError::Failed(e.to_string()))?;
+        let agent = Agent::start(Bridge(phone), paths, key, Options::default());
+        Ok(Arc::new(PactAgent {
+            agent: Mutex::new(agent),
+        }))
+    }
+
+    pub fn tick(&self) {
+        self.lock().tick();
+    }
+
+    /// Reports why it stops. `expected` is for a shutdown; anything else is
+    /// a problem on the dashboard.
+    pub fn stop(&self, reason: String, expected: bool) {
+        self.lock().stop(&reason, expected);
+    }
+
+    /// Something the app noticed, such as a permission turned off.
+    pub fn report_problem(&self, message: String) {
+        self.lock().report_problem(&message);
+    }
+}
+
+impl PactAgent {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Agent<Bridge>> {
+        self.agent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Pairs with the server using a code from the Devices page, or a token.
+/// Returns the device's name on the server.
+#[uniffi::export]
+pub fn enroll(dir: String, server: String, code: String) -> Result<String, PactError> {
+    let paths = paths(&dir);
+    std::fs::create_dir_all(&paths.dir).map_err(|e| PactError::Failed(e.to_string()))?;
+    let (settings, name) = pact_agent::sync::enroll(&server, &code)?;
+    let today = pact_core::Limits::default().day_of(chrono::Local::now().naive_local());
+    let (mut state, _) = State::load(&paths.state(), today);
+    state.device_name = Some(name.clone());
+    state.save(&paths.state())?;
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    write_atomic(&paths.settings(), &text).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// Whether the app was paired with a server.
+#[uniffi::export]
+pub fn is_enrolled(dir: String) -> bool {
+    paths(&dir).settings().exists()
+}
+
+/// The server built in at compile time, to fill in the pairing form.
+#[uniffi::export]
+pub fn built_in_server() -> String {
+    BUILT_IN_SERVER.to_owned()
+}
+
+/// The same summary as `pact-linux status`.
+#[uniffi::export]
+pub fn status(dir: String) -> String {
+    match public_key() {
+        Ok(key) => pact_agent::status_text(&paths(&dir), &key),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The build, for the app's About line.
+#[uniffi::export]
+pub fn version() -> String {
+    pact_agent::VERSION.to_owned()
+}

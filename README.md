@@ -28,6 +28,7 @@ It's meant to make impulsive bypassing hard, not to be tamper-proof.
 | `pact-helper.exe` | the PC, in each logged-in session | Says what's on screen; warns and locks at night |
 | `pact-setup.exe` | the PC | Installs and enrolls, applies configs, removes, shows status |
 | `pact-user.exe` | the PC, as the user, without administrator rights | `pact-agent` for one Windows account, when no administrator is at hand |
+| `pact-android` | an Android phone, in the Pact app | `pact-agent` for Android, called from the app's Kotlin code (`android/`) |
 | `pact-server` | the VPS | Accounts, rules, requests, device reports; signs configs |
 | `pact-web` | the browser | The dashboard, in Rust (Dioxus), served by `pact-server` |
 
@@ -430,6 +431,46 @@ not hidden: the dashboard gets "Pact stopped: asked to stop", then the device
 goes silent, and the next start reports "Pact wasn't running from … to …".
 Wayland isn't supported: only programs running through XWayland would be seen.
 
+## Android
+
+The Pact app runs the same shared agent as the PCs: the Rust crate
+`pact-android`, built into the app, with a small Kotlin part in `android/`
+for what only Android can do. It runs as an **accessibility service**, which
+Android keeps running from boot while it's on. That lets it:
+
+- see which app is in front (by package name, such as
+  `com.google.android.youtube`: that's what goes in a group's apps)
+- go back to the home screen when a group's limit is reached
+- lock the phone at night
+- show warnings as notifications, with "More time…" and "Later tonight…"
+
+The home screen, system UI, settings and installers are never counted. Calls
+and messages can be counted but are never closed. Turning the service off is
+reported as a problem, as is turning notifications off.
+
+**Install:** add the phone on the Devices page, download `pact-android.apk`
+on the phone, open it and install (allow installing from the browser). In
+Pact, keep the server address, type the code and tap Pair; allow
+notifications; then turn on Pact in Settings › Accessibility. On Android 13
+and later the switch is greyed out at first for an app installed from a
+file: App info › ⋮ › **Allow restricted settings**, then try again.
+
+**Update:** download the new APK and install it over the old one. Pairing,
+rules and usage stay. Every build is signed with the same key
+(`keys/pact-android.jks`, kept out of git): an APK signed with another key
+can't update it.
+
+**Build** (Android SDK with NDK, `cargo install cargo-ndk`):
+
+```sh
+PACT_SERVER=https://pact.example.org bash scripts/build-android.sh   # → dist/pact-android.apk
+PACT_ANDROID_ABIS=arm64-v8a,x86_64 bash scripts/build-android.sh      # also for the emulator
+```
+
+CI builds it when the secrets `PACT_ANDROID_KEYSTORE` (the keystore, in
+base64) and `PACT_ANDROID_KEYSTORE_PASSWORD` are set, and offers it on the
+Devices page.
+
 ## Test plan
 
 **None of the Windows behaviour has been run yet.** The shared agent has
@@ -541,6 +582,10 @@ After a push that changes the device programs, once it's deployed:
 - **Removal tokens:** expiry uses the PC's clock, so a saved token could be reused
   by turning the clock back. Keep tokens short-lived and delete them after use.
 - **Overrides:** there are none yet. The gap after each unlock is the only margin.
+- **Android:** Pact can't list other apps' processes, so "counted whenever
+  open" groups count only while the app is in front. It can be uninstalled or
+  switched off in Accessibility like any app; both show on the dashboard (a
+  stop, then silence). Websites in phone browsers aren't seen yet.
 - **Websites:** budgets only see programs, so YouTube or Crunchyroll in a browser
   count as the browser. That needs the browser extension.
 - **Usage file:** an administrator can reset today's totals by editing

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/pact-agent",
+    "crates/pact-android",
     "crates/pact-core",
     "crates/pact-admin",
     "crates/pact-linux",

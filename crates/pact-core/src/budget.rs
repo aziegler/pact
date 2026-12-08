@@ -286,6 +286,14 @@ pub struct Ledger {
     /// Groups already told their limit is reached.
     #[serde(default)]
     announced: BTreeSet<String>,
+    /// How often the day was recounted under new rules. Totals may then
+    /// go down, which is otherwise a sign of a reset count.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub recounts: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -305,6 +313,7 @@ impl Ledger {
             apps: BTreeMap::new(),
             warned: BTreeMap::new(),
             announced: BTreeSet::new(),
+            recounts: 0,
         }
     }
 
@@ -349,6 +358,7 @@ impl Ledger {
         if self.apps.is_empty() {
             return;
         }
+        self.recounts += 1;
         let mut recounted: BTreeMap<String, u64> = BTreeMap::new();
         for group in limits
             .groups

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Pact counts the time spent in each app, as agreed in your rules, and reports it to your Pact server. When a limit is reached it goes back to the home screen, and at night it locks the phone. It reads only which app is in front; it doesn\'t read what you type.</string>
+</resources>

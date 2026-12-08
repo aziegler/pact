@@ -615,6 +615,28 @@ async fn reports_store_usage_and_events_and_flag_problems() {
         "{messages:?}"
     );
 
+    // Recounted under new rules: a lower total is taken, without alarm.
+    t.call(
+        "POST",
+        "/api/device/report",
+        Some(&device),
+        Some(json!({
+            "device_time": now + 3 * 3600,
+            "usage": [{"day": today, "seconds": {"Games": 300}, "recounts": 1}]
+        })),
+    )
+    .await;
+    let (_, usage, _) = t.call("GET", "/api/usage", Some(&him), None).await;
+    assert_eq!(usage[0]["seconds"], 300, "a recounted day may go down");
+    let (_, events, _) = t.call("GET", "/api/events", Some(&him), None).await;
+    let downs = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["message"].as_str().unwrap().contains("went down"))
+        .count();
+    assert_eq!(downs, 1, "only the unexplained drop is flagged");
+
     // Still off: no second clock event. Back in tolerance: one more.
     t.call(
         "POST",
