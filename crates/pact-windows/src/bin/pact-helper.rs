@@ -24,7 +24,7 @@ mod imp {
 
     use pact_core::{Config, Warning, WarningTracker};
     use pact_windows::{
-        SAMPLE_PIPE, device_name, load_config, log_to, paths, read_notices, session,
+        SAMPLE_PIPE, agent_state, load_config, log_to, paths, read_notices, session,
     };
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
@@ -37,7 +37,7 @@ mod imp {
         wait_to_be_the_only_helper();
 
         let mut config: Option<Config> = None;
-        let mut device: Option<String> = None;
+        let mut agent: Option<pact_agent::State> = None;
         let mut last_reload: Option<Instant> = None;
         let mut last_lock: Option<Instant> = None;
         let mut tracker = WarningTracker::default();
@@ -53,8 +53,8 @@ mod imp {
                 last_reload = Some(Instant::now());
                 reload(&mut config, &mut reported_error);
                 // Kept if the file can't be read for a moment.
-                if let Some(name) = device_name() {
-                    device = Some(name);
+                if let Some(state) = agent_state() {
+                    agent = Some(state);
                 }
             }
 
@@ -66,8 +66,14 @@ mod imp {
             }
 
             if let Some(config) = &config {
-                // Only the night windows meant for this PC.
-                let night = config.night.for_device(device.as_deref());
+                // Only the night windows meant for this PC, moved by any
+                // "later tonight".
+                let device = agent.as_ref().and_then(|a| a.device_name.as_deref());
+                let delays = agent
+                    .as_ref()
+                    .map(|a| a.delays(config.limits.day_starts))
+                    .unwrap_or_default();
+                let night = config.night.for_device(device).delayed(delays);
                 let now = chrono::Local::now().naive_local();
                 if night.is_night(now) {
                     let every = Duration::from_secs(u64::from(night.relock_seconds.max(1)));
@@ -79,7 +85,7 @@ mod imp {
                     // The next night should lock straight away.
                     last_lock = None;
                     if let Some(warning) = tracker.poll(&night, now) {
-                        show_warning(warning);
+                        show_warning(warning, agent.as_ref());
                     }
                 }
             }
@@ -175,13 +181,19 @@ mod imp {
         }
     }
 
-    fn show_warning(warning: Warning) {
+    fn show_warning(warning: Warning, agent: Option<&pact_agent::State>) {
         let minutes = warning.minutes_left;
         let unit = if minutes == 1 { "minute" } else { "minutes" };
-        session::show(&format!(
-            "Night mode starts in {minutes} {unit}, at {}.\n\nThis PC will lock then.",
-            warning.starts_at.format("%H:%M"),
-        ));
+        let link = agent
+            .and_then(pact_agent::State::later_tonight_url)
+            .map(|url| ("Later tonight…".to_owned(), url));
+        session::show_with_link(
+            &format!(
+                "Night mode starts in {minutes} {unit}, at {}.\n\nThis PC will lock then.",
+                warning.starts_at.format("%H:%M"),
+            ),
+            link,
+        );
     }
 
     /// The helper runs as the user and can't write to the service's folder.

@@ -27,6 +27,7 @@ fn starting_rules() -> RuleSet {
             windows: vec![],
             warn_minutes: vec![15, 5, 1],
             relock_seconds: 60,
+            delays: Vec::new(),
         },
         limits: Limits::default(),
     }

@@ -142,6 +142,7 @@ mod tests {
                 windows: vec![],
                 warn_minutes: vec![5],
                 relock_seconds: 60,
+                delays: Vec::new(),
             },
             limits: Limits::default(),
         }

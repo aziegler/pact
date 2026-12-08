@@ -16,12 +16,14 @@ pub mod signed_key {
 }
 
 pub use budget::{
-    Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, Notice, OTHER_APPS,
-    OTHERS_GROUP, Others, Review, is_protected,
+    Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, NIGHT_DELAY, Notice,
+    OTHER_APPS, OTHERS_GROUP, Others, Review, is_protected,
 };
 pub use event::EventKind;
 pub use sample::Sample;
-pub use schedule::{Config, ConfigError, NightWindow, Rules, Schedule, Warning, WarningTracker};
+pub use schedule::{
+    Config, ConfigError, Delay, NightWindow, Rules, Schedule, Warning, WarningTracker,
+};
 #[cfg(feature = "signing")]
 pub use signed::{
     SignedError, generate_key, public_key_from_text, public_key_to_text, sign_config, sign_removal,

@@ -811,6 +811,7 @@ async fn move_device(
                 windows: Vec::new(),
                 warn_minutes: vec![15, 5, 1],
                 relock_seconds: 60,
+                delays: Vec::new(),
             },
             limits: pact_core::Limits::default(),
         },
@@ -1371,10 +1372,17 @@ async fn add_extension(
             &state,
             targets,
             Message {
-                title: format!(
-                    "{} took {} more minutes for {group}",
-                    user.name, body.minutes
-                ),
+                title: if group == pact_core::NIGHT_DELAY {
+                    format!(
+                        "{} moved night mode {} minutes later tonight",
+                        user.name, body.minutes
+                    )
+                } else {
+                    format!(
+                        "{} took {} more minutes for {group}",
+                        user.name, body.minutes
+                    )
+                },
                 body: match body.note.trim() {
                     "" => "From their daily allowance.".to_owned(),
                     note => note.to_owned(),
@@ -1391,7 +1399,11 @@ async fn add_extension(
             &state,
             targets,
             Message {
-                title: format!("{} more minutes for {group}", body.minutes),
+                title: if group == pact_core::NIGHT_DELAY {
+                    format!("Night mode {} minutes later tonight", body.minutes)
+                } else {
+                    format!("{} more minutes for {group}", body.minutes)
+                },
                 body: decision_body(&user, &body.note, "For today.".into()),
                 url: "/".into(),
                 tag: format!("extension-{id}"),

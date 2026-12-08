@@ -39,6 +39,10 @@ impl Default for Limits {
 /// The name the budget for programs in no group is counted under.
 pub const OTHERS_GROUP: &str = "Other programs";
 
+/// "More time" under this name moves night mode later: the minutes delay
+/// the night that starts on that day. No group may be called this.
+pub const NIGHT_DELAY: &str = "Night mode";
+
 /// A budget for programs in no group, counted while on screen. Once it's
 /// used up, whichever of them comes to the front is closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,7 +146,7 @@ impl Limits {
             if group.name.trim().is_empty() {
                 return Err(ConfigError::EmptyGroupName);
             }
-            if group.name == OTHERS_GROUP {
+            if group.name == OTHERS_GROUP || group.name == NIGHT_DELAY {
                 return Err(ConfigError::ReservedGroupName(group.name.clone()));
             }
             if !names.insert(group.name.as_str()) {
@@ -331,6 +335,59 @@ impl Ledger {
             OTHER_APPS.to_owned()
         };
         *self.apps.entry(key).or_default() += seconds;
+    }
+
+    /// Recounts the day's budgets from the time per program, under `limits`:
+    /// when the rules change, the whole day counts under the new groups. A
+    /// program added to Games today brings its earlier time with it.
+    ///
+    /// Groups counted whenever open keep their own count, since programs
+    /// running side by side would otherwise count twice. Budgets the new
+    /// rules dropped go to zero, so the server's copy follows.
+    pub fn regroup(&mut self, limits: &Limits) {
+        // Days recorded before programs were counted have nothing to go by.
+        if self.apps.is_empty() {
+            return;
+        }
+        let mut recounted: BTreeMap<String, u64> = BTreeMap::new();
+        for group in limits
+            .groups
+            .iter()
+            .filter(|g| g.counting == Counting::Foreground)
+        {
+            let total = self
+                .apps
+                .iter()
+                .filter(|(app, _)| group.matches(app))
+                .map(|(_, seconds)| *seconds)
+                .sum();
+            recounted.insert(group.name.clone(), total);
+        }
+        if limits.others.is_some() {
+            let total = self
+                .apps
+                .iter()
+                .filter(|(app, _)| limits.counts_as_other(app))
+                .map(|(_, seconds)| *seconds)
+                .sum();
+            recounted.insert(OTHERS_GROUP.to_owned(), total);
+        }
+        let running: BTreeSet<&str> = limits
+            .groups
+            .iter()
+            .filter(|g| g.counting == Counting::Running)
+            .map(|g| g.name.as_str())
+            .collect();
+        for (group, seconds) in self.seconds.iter_mut() {
+            if !running.contains(group.as_str()) {
+                *seconds = recounted.remove(group).unwrap_or(0);
+            }
+        }
+        for (group, seconds) in recounted {
+            if seconds > 0 {
+                self.seconds.insert(group, seconds);
+            }
+        }
     }
 
     /// This device's and the other devices' time together.
@@ -672,6 +729,50 @@ mod tests {
         // Known ones keep counting under their own name.
         ledger.add_app("firefox", 1);
         assert_eq!(ledger.apps["firefox"], 6);
+    }
+
+    #[test]
+    fn rule_changes_recount_the_whole_day() {
+        let mut ledger = Ledger::new(day(1));
+        // League counted under other programs, before it joined Games.
+        ledger.add_app("League.exe", minutes(9));
+        ledger.add_app("Game.exe", minutes(20));
+        ledger.add_app("firefox.exe", minutes(10));
+        ledger.add_app("explorer.exe", minutes(5));
+        ledger.add("Games", minutes(20));
+        ledger.add(OTHERS_GROUP, minutes(19));
+        ledger.add("Old", minutes(3));
+        ledger.add("Build", minutes(50));
+
+        let mut games = group("Games", 60, 0);
+        games.apps.push("league.exe".into());
+        let mut build = group("Build", 60, 0);
+        build.apps = vec!["cargo.exe".into()];
+        build.counting = Counting::Running;
+        let mut new = limits(vec![games, build]);
+        new.others = Some(Others {
+            daily_minutes: 60,
+            warn_minutes: vec![],
+            grace_minutes: 0,
+            allowed: vec![],
+        });
+        ledger.regroup(&new);
+
+        assert_eq!(ledger.own("Games"), minutes(29));
+        // firefox only: explorer is protected, League moved to Games.
+        assert_eq!(ledger.own(OTHERS_GROUP), minutes(10));
+        // Dropped from the rules: zero, so the server's copy follows.
+        assert_eq!(ledger.seconds["Old"], 0);
+        // Counted whenever open: kept as counted.
+        assert_eq!(ledger.own("Build"), minutes(50));
+    }
+
+    #[test]
+    fn days_without_programs_are_left_alone() {
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(20));
+        ledger.regroup(&limits(vec![]));
+        assert_eq!(ledger.own("Games"), minutes(20));
     }
 
     #[test]

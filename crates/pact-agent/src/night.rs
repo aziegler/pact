@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDateTime;
 use pact_core::{Schedule, WarningTracker};
 
-use crate::platform::Platform;
+use crate::platform::{Link, Platform};
 
 #[derive(Default)]
 pub struct Night {
@@ -25,6 +25,7 @@ impl Night {
         now: NaiveDateTime,
         at: Instant,
         platform: &mut dyn Platform,
+        later: Option<&Link>,
     ) -> NightStep {
         if schedule.is_night(now) {
             let every = Duration::from_secs(u64::from(schedule.relock_seconds.max(1)));
@@ -47,7 +48,10 @@ impl Night {
                     "Night mode starts in {minutes} {unit}, at {}. The screen will lock then.",
                     warning.starts_at.format("%H:%M"),
                 );
-                platform.notify(&text);
+                match later {
+                    Some(link) => platform.notify_with_link(&text, link),
+                    None => platform.notify(&text),
+                }
                 NightStep::Warned(text)
             }
             None => NightStep::Nothing,

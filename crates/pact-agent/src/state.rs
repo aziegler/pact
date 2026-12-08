@@ -1,11 +1,12 @@
 //! What the agent keeps between restarts: today's usage, finished days and
 //! events the server hasn't received yet, and when it was last alive.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use chrono::NaiveDate;
-use pact_core::{EventKind, Ledger};
+use chrono::{NaiveDate, NaiveTime};
+use pact_core::{Delay, EventKind, Ledger};
 use serde::{Deserialize, Serialize};
 
 use crate::files::write_atomic;
@@ -63,6 +64,10 @@ pub struct State {
     /// The server the rules in force came from, to notice a move to another.
     #[serde(default)]
     pub rules_from: Option<String>,
+    /// Minutes night mode starts later, per budget day ("later tonight").
+    /// Kept past the day's end: that night may still be going on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub night_delays: BTreeMap<NaiveDate, u32>,
 }
 
 impl State {
@@ -80,7 +85,24 @@ impl State {
             program: None,
             clean_stop: false,
             rules_from: None,
+            night_delays: BTreeMap::new(),
         }
+    }
+
+    /// The nights moved later, for [`pact_core::Schedule::delayed`].
+    pub fn delays(&self, day_starts: NaiveTime) -> Vec<Delay> {
+        self.night_delays
+            .iter()
+            .filter_map(|(day, minutes)| Delay::for_day(*day, day_starts, *minutes))
+            .collect()
+    }
+
+    /// The dashboard page to move tonight's night mode later, once the
+    /// device knows its server and owner.
+    pub fn later_tonight_url(&self) -> Option<String> {
+        let base = self.rules_from.as_deref()?.trim_end_matches('/');
+        let owner = self.owner?;
+        Some(format!("{base}/?user={owner}&more=Night%20mode"))
     }
 
     /// The saved state, or a fresh one with the reason it couldn't be read.

@@ -58,6 +58,32 @@ pub struct Schedule {
     /// How often to lock again during night mode. This is also how long
     /// someone gets after unlocking, which leaves time for an emergency.
     pub relock_seconds: u32,
+    /// Nights moved later ("later tonight"), given day by day. Never part of
+    /// the signed rules.
+    #[serde(skip)]
+    pub delays: Vec<Delay>,
+}
+
+/// Nights starting from `from` and before `until` start `minutes` later. A
+/// night delayed past its end doesn't happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delay {
+    pub from: NaiveDateTime,
+    pub until: NaiveDateTime,
+    pub minutes: u32,
+}
+
+impl Delay {
+    /// For the night that starts during the budget day `day`, which begins
+    /// at `day_starts` (04:00 by default) and lasts until the next one.
+    pub fn for_day(day: chrono::NaiveDate, day_starts: NaiveTime, minutes: u32) -> Option<Delay> {
+        let from = day.and_time(day_starts);
+        Some(Delay {
+            from,
+            until: from.checked_add_days(Days::new(1))?,
+            minutes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,6 +187,29 @@ impl Schedule {
         schedule
     }
 
+    /// The same schedule with nights moved later.
+    pub fn delayed(mut self, delays: Vec<Delay>) -> Schedule {
+        self.delays = delays;
+        self
+    }
+
+    /// A window's night starting on `date`, moved by any delay.
+    fn occurrence(
+        &self,
+        window: &NightWindow,
+        date: chrono::NaiveDate,
+    ) -> Option<(NaiveDateTime, NaiveDateTime)> {
+        let (start, end) = window.occurrence_on(date)?;
+        let minutes: u32 = self
+            .delays
+            .iter()
+            .filter(|delay| delay.from <= start && start < delay.until)
+            .map(|delay| delay.minutes)
+            .sum();
+        let start = start + chrono::Duration::minutes(i64::from(minutes));
+        (start < end).then_some((start, end))
+    }
+
     /// Whether `now` (local wall-clock time) falls inside night mode.
     pub fn is_night(&self, now: NaiveDateTime) -> bool {
         // Yesterday matters because a window can run past midnight.
@@ -169,7 +218,7 @@ impl Schedule {
             [yesterday, Some(now.date())]
                 .into_iter()
                 .flatten()
-                .filter_map(|date| window.occurrence_on(date))
+                .filter_map(|date| self.occurrence(window, date))
                 .any(|(start, end)| start <= now && now < end)
         })
     }
@@ -181,9 +230,9 @@ impl Schedule {
             .flat_map(|window| {
                 // Every weekday appears within 8 days, including today's
                 // weekday next week if today's start has already passed.
-                (0..=7).filter_map(|offset| {
+                (0..=7).filter_map(move |offset| {
                     let date = now.date().checked_add_days(Days::new(offset))?;
-                    window.occurrence_on(date).map(|(start, _)| start)
+                    self.occurrence(window, date).map(|(start, _)| start)
                 })
             })
             .filter(|start| *start > now)
@@ -291,7 +340,34 @@ mod tests {
             }],
             warn_minutes: vec![15, 5, 1],
             relock_seconds: 60,
+            delays: vec![],
         }
+    }
+
+    #[test]
+    fn a_delay_moves_that_night_only() {
+        // Monday 2026-11-30, 22:30 to 06:30; the budget day starts at 04:00.
+        let monday = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let at = |d: u32, h: u32, m: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 11, d)
+                .or_else(|| chrono::NaiveDate::from_ymd_opt(2026, 12, d - 30))
+                .unwrap()
+                .and_time(time(h, m))
+        };
+        let mut every_day = schedule(vec![Mon, Tue], time(22, 30), time(6, 30));
+        every_day = every_day.delayed(vec![Delay::for_day(monday, time(4, 0), 60).unwrap()]);
+        assert!(!every_day.is_night(at(30, 23, 0)));
+        assert!(every_day.is_night(at(30, 23, 30)));
+        assert_eq!(every_day.next_start(at(30, 21, 0)), Some(at(30, 23, 30)));
+        // Past the budget day's end it's still Monday's night.
+        assert!(every_day.is_night(at(31, 5, 0)));
+        // Tuesday's night isn't moved.
+        assert_eq!(every_day.next_start(at(31, 12, 0)), Some(at(31, 22, 30)));
+
+        let skipped = schedule(vec![Mon], time(22, 30), time(6, 30))
+            .delayed(vec![Delay::for_day(monday, time(4, 0), 12 * 60).unwrap()]);
+        assert!(!skipped.is_night(at(30, 23, 0)));
+        assert!(!skipped.is_night(at(31, 5, 0)));
     }
 
     fn overnight_monday() -> Schedule {

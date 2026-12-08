@@ -294,6 +294,7 @@ but stopping shows on the dashboard):
 
     /// Stops the account's program normally, replaces it and starts it again.
     fn update_user() -> Result<(), Box<dyn Error>> {
+        not_as_administrator()?;
         if !user::installed() {
             return Err("Pact isn't installed for this account: use `install --user`".into());
         }
@@ -522,8 +523,24 @@ but stopping shows on the dashboard):
         Ok(())
     }
 
+    /// Account-only commands must run as the account Pact is for. Run as
+    /// administrator, they would act on the administrator's account.
+    fn not_as_administrator() -> Result<(), Box<dyn Error>> {
+        // SAFETY: takes no arguments.
+        if unsafe { IsUserAnAdmin() }.as_bool() {
+            return Err(
+                "for one account, run pact-setup from that account, without \
+                 administrator rights: as administrator it would install for the \
+                 administrator's account instead"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Installs `pact-user.exe` for this account: it starts at every login.
     fn install_user(server: &str, code: &str) -> Result<(), Box<dyn Error>> {
+        not_as_administrator()?;
         public_key()?;
         if machine_installed() {
             return Err("Pact is already installed for the whole PC".into());
@@ -576,6 +593,7 @@ but stopping shows on the dashboard):
     }
 
     fn enroll_user(server: &str, code: &str) -> Result<(), Box<dyn Error>> {
+        not_as_administrator()?;
         if !user::installed() {
             return Err("Pact isn't installed for this account: use `install --user`".into());
         }

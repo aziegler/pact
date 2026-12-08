@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use dioxus::prelude::*;
-use pact_core::Limits;
+use pact_core::{Limits, NIGHT_DELAY};
 
 use super::programs::ProgramList;
 use crate::api::{
@@ -76,6 +76,10 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
         *extra.entry(e.group.clone()).or_default() += e.minutes;
     }
     let day_starts = limits.day_starts.format("%H:%M").to_string();
+    let has_night = config
+        .as_ref()
+        .is_some_and(|c| !c.rules.night.windows.is_empty());
+    let night_delay = extra.get(NIGHT_DELAY).copied().unwrap_or(0);
     let items = today_items(&limits, &used);
     let whose = if user == use_me().id {
         "your".to_owned()
@@ -104,6 +108,30 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
                         day: today.to_string(),
                         open: focus.as_deref() == Some(name.as_str()),
                         group: name,
+                        left: allowance.as_ref().map(|a| a.left_minutes),
+                        on_given: move |_| data.restart(),
+                    }
+                }
+            }
+            if has_night {
+                div { class: "night-row",
+                    span { "Night mode tonight: " }
+                    span { class: "muted",
+                        if night_delay >= NIGHT_SKIPPED {
+                            "off"
+                        } else if night_delay > 0 {
+                            "{night_delay} min later than usual"
+                        } else {
+                            "as usual"
+                        }
+                    }
+                }
+                if night_delay < NIGHT_SKIPPED && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
+                    MoreTime {
+                        user,
+                        day: today.to_string(),
+                        open: focus.as_deref() == Some(NIGHT_DELAY),
+                        group: NIGHT_DELAY.to_owned(),
                         left: allowance.as_ref().map(|a| a.left_minutes),
                         on_given: move |_| data.restart(),
                     }
@@ -143,10 +171,16 @@ fn MoreTime(
     let mut note = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    let label = if group == NIGHT_DELAY {
+        "Later tonight…"
+    } else {
+        "More time…"
+    };
+    let night = group == NIGHT_DELAY;
     if !open() {
         return rsx! {
             div { class: "more-time",
-                button { class: "link", onclick: move |_| open.set(true), "More time…" }
+                button { class: "link", onclick: move |_| open.set(true), "{label}" }
             }
         };
     }
@@ -171,8 +205,14 @@ fn MoreTime(
             }
         }
     };
-    let mut choices: Vec<u32> = [15u32, 30, 60]
-        .into_iter()
+    let base: &[u32] = if night {
+        &[30, 60, 120, NIGHT_SKIPPED]
+    } else {
+        &[15, 30, 60]
+    };
+    let mut choices: Vec<u32> = base
+        .iter()
+        .copied()
         .filter(|m| left.is_none_or(|left| *m <= left))
         .collect();
     if let Some(left) = left
@@ -192,7 +232,11 @@ fn MoreTime(
                         let give = give.clone();
                         move |_| give(minutes)
                     },
-                    "+{minutes} min"
+                    if minutes >= NIGHT_SKIPPED {
+                        "Not tonight"
+                    } else {
+                        "+{minutes} min"
+                    }
                 }
             }
             input {
@@ -207,6 +251,10 @@ fn MoreTime(
         }
     }
 }
+
+/// Minutes of "later tonight" that switch night mode off for the night:
+/// the most one grant can give.
+const NIGHT_SKIPPED: u32 = 12 * 60;
 
 /// Seconds per group, added up over devices.
 fn totals(rows: &[UsageRow]) -> BTreeMap<String, u64> {

@@ -85,8 +85,14 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
 /// This PC's name on the server, as the service last saved it, for night
 /// windows that name devices.
 pub fn device_name() -> Option<String> {
+    agent_state()?.device_name
+}
+
+/// What the service's agent last saved: the device's name, owner and
+/// nights moved later. Readable from the helpers.
+pub fn agent_state() -> Option<State> {
     let text = fs::read_to_string(paths().state()).ok()?;
-    serde_json::from_str::<State>(&text).ok()?.device_name
+    serde_json::from_str::<State>(&text).ok()
 }
 
 /// Messages the service leaves for the helpers to show on their banner.

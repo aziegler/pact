@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use pact_core::signed_key::VerifyingKey;
-use pact_core::{Counting, EventKind, Limits, Notice, OTHERS_GROUP};
+use pact_core::{Counting, EventKind, Limits, NIGHT_DELAY, Notice, OTHERS_GROUP};
+
+/// A night moved this many minutes later is skipped: the most "more time"
+/// one grant can give.
+const NIGHT_SKIPPED: u32 = 12 * 60;
 
 use crate::files::{Paths, log_to};
 use crate::night::{Night, NightStep};
@@ -249,17 +253,24 @@ impl<P: Platform> Agent<P> {
         if self.state.roll_to(limits.day_of(now)) {
             self.save(unix);
         }
-        // Only the night windows meant for this device.
-        let schedule = self
-            .store
-            .config()
-            .map(|c| c.night.for_device(self.state.device_name.as_deref()));
+        // Only the night windows meant for this device, moved by any
+        // "later tonight".
+        let delays = self.state.delays(limits.day_starts);
+        let schedule = self.store.config().map(|c| {
+            c.night
+                .for_device(self.state.device_name.as_deref())
+                .delayed(delays)
+        });
         let night = schedule.as_ref().is_some_and(|s| s.is_night(now));
         self.count(&limits, elapsed, night, unix, at);
 
         if self.options.enforce_night
             && let Some(schedule) = schedule
-            && let NightStep::Warned(text) = self.night.tick(&schedule, now, at, &mut self.platform)
+            && let NightStep::Warned(text) = {
+                let later = self.later_tonight_link();
+                self.night
+                    .tick(&schedule, now, at, &mut self.platform, later.as_ref())
+            }
         {
             self.log(&text);
         }
@@ -322,6 +333,9 @@ impl<P: Platform> Agent<P> {
     fn take(&mut self, text: &str, unix: i64, source: &str, from_server: bool) {
         match self.store.offer(text, from_server) {
             Ok(Offer::Applied(version)) => {
+                // The whole day counts under the new groups.
+                let limits = self.limits();
+                self.state.ledger.regroup(&limits);
                 if from_server {
                     self.state.rules_from = self.server.as_ref().map(|s| s.base().to_owned());
                 }
@@ -586,9 +600,32 @@ impl<P: Platform> Agent<P> {
         {
             self.state.ledger.others = others.seconds;
         }
-        if let Some(extra) = answer.extra
+        if let Some(mut extra) = answer.extra
             && extra.day == self.state.ledger.day
         {
+            if let Some(seconds) = extra.seconds.remove(NIGHT_DELAY) {
+                let minutes = u32::try_from(seconds / 60).unwrap_or(u32::MAX);
+                let had = self
+                    .state
+                    .night_delays
+                    .get(&extra.day)
+                    .copied()
+                    .unwrap_or(0);
+                if minutes > had {
+                    self.state.night_delays.insert(extra.day, minutes);
+                    let text = if minutes >= NIGHT_SKIPPED {
+                        "No night mode tonight.".to_owned()
+                    } else {
+                        format!("Night mode starts {} minutes later tonight.", minutes - had)
+                    };
+                    self.platform.notify(&text);
+                    self.event(Utc::now().timestamp(), &text);
+                }
+            }
+            // Only this night and the one before matter.
+            if let Some(oldest) = extra.day.pred_opt() {
+                self.state.night_delays.retain(|day, _| *day >= oldest);
+            }
             for (group, &seconds) in &extra.seconds {
                 if seconds > self.state.ledger.extra(group) {
                     self.log(&format!(
@@ -644,6 +681,15 @@ impl<P: Platform> Agent<P> {
 
     /// The dashboard's Today page for this device's owner, with "More time…"
     /// open for `group`: the same page as the phone notification's button.
+    fn later_tonight_link(&self) -> Option<Link> {
+        let base = self.server.as_ref()?.base().trim_end_matches('/');
+        let owner = self.state.owner?;
+        Some(Link {
+            label: "Later tonight…".to_owned(),
+            url: format!("{base}/?user={owner}&more={}", query_value(NIGHT_DELAY)),
+        })
+    }
+
     fn more_time_link(&self, group: Option<&str>) -> Option<Link> {
         let base = self.server.as_ref()?.base().trim_end_matches('/');
         let owner = self.state.owner?;
