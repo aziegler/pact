@@ -79,6 +79,8 @@ jobs:
           mkdir -p out/devices
           cp target/x86_64-pc-windows-gnu/release/pact-{service,helper,setup,user}.exe out/devices/
           cp target/x86_64-unknown-linux-musl/release/pact-linux out/devices/
+      - name: Check the Gradle wrapper is Gradle's own
+        uses: gradle/actions/wrapper-validation@v4
       - name: Android app
         if: env.PACT_PUBLIC_KEY != '' && env.PACT_ANDROID_KEYSTORE_PASSWORD != ''
         env:
