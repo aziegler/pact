@@ -436,15 +436,20 @@ impl Ledger {
             let in_use = active.contains(&group.name);
             let extra = self.extra(&group.name);
             let limit = group.limit_seconds() + extra;
+            // Time to finish comes once, after the daily limit, and counts as
+            // used. More time extends the day from the limit: it doesn't add
+            // another time to finish, and never ends sooner than the first.
+            let close = group.close_seconds().max(limit);
 
             if used >= limit {
                 if in_use && self.announced.insert(group.name.clone()) {
                     review.notices.push(Notice::LimitReached {
                         group: group.name.clone(),
-                        grace_minutes: group.grace_minutes,
+                        grace_minutes: u32::try_from((close - used).div_ceil(60))
+                            .unwrap_or(u32::MAX),
                     });
                 }
-                if used >= group.close_seconds() + extra {
+                if used >= close {
                     review.closed.push(group.name.clone());
                 }
                 continue;
@@ -809,5 +814,62 @@ mod tests {
         let review = ledger.review(&limits, &active(&["Games"]));
         assert_eq!(review.closed, vec!["Games".to_owned()]);
         assert!(matches!(review.notices[0], Notice::LimitReached { .. }));
+    }
+
+    #[test]
+    fn more_time_counts_the_time_to_finish_and_adds_none() {
+        // 30 minutes, then 10 to finish.
+        let limits = limits(vec![group("Games", 30, 10)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(40));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+
+        // 15 more minutes: the 10 taken to finish count, so 5 are left,
+        // and none to finish after them.
+        ledger.set_extra([("Games".to_owned(), minutes(15))].into());
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert!(review.closed.is_empty());
+        assert_eq!(
+            review.notices,
+            vec![Notice::Warning {
+                group: "Games".into(),
+                minutes_left: 5
+            }]
+        );
+        ledger.add("Games", minutes(5));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+        assert_eq!(
+            review.notices,
+            vec![Notice::LimitReached {
+                group: "Games".into(),
+                grace_minutes: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn more_time_shorter_than_the_time_to_finish_takes_nothing_away() {
+        let limits = limits(vec![group("Games", 30, 10)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(33));
+        ledger.review(&limits, &active(&["Games"]));
+        // The limit moves to 35; closing stays at 40, as before.
+        ledger.set_extra([("Games".to_owned(), minutes(5))].into());
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert!(review.closed.is_empty());
+        ledger.add("Games", minutes(2));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(
+            review.notices,
+            vec![Notice::LimitReached {
+                group: "Games".into(),
+                grace_minutes: 5
+            }]
+        );
+        ledger.add("Games", minutes(5));
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
 }
