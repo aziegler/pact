@@ -202,7 +202,7 @@ impl Limits {
             && !others
                 .allowed
                 .iter()
-                .any(|app| app.eq_ignore_ascii_case(exe))
+                .any(|app| crate::site::covers(app, exe))
     }
 
     /// Every budget: the groups, then other programs if they have one. The
@@ -235,10 +235,10 @@ impl Limits {
 }
 
 impl Group {
-    /// Whether a program file name belongs to this group.
+    /// Whether a program file name, or a site, belongs to this group. A
+    /// site in the group also covers its subdomains.
     pub fn matches(&self, exe: &str) -> bool {
-        let exe = exe.to_lowercase();
-        self.apps.iter().any(|app| app.to_lowercase() == exe)
+        self.apps.iter().any(|app| crate::site::covers(app, exe))
     }
 
     fn limit_seconds(&self) -> u64 {
@@ -471,7 +471,7 @@ impl Ledger {
                 if in_use && self.announced.insert(group.name.clone()) {
                     review.notices.push(Notice::LimitReached {
                         group: group.name.clone(),
-                        grace_minutes: u32::try_from((close - used).div_ceil(60))
+                        grace_minutes: u32::try_from(close.saturating_sub(used).div_ceil(60))
                             .unwrap_or(u32::MAX),
                     });
                 }
@@ -925,6 +925,24 @@ mod tests {
         );
         ledger.add("Games", minutes(10));
         let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(review.closed, vec!["Games".to_owned()]);
+    }
+
+    #[test]
+    fn taking_away_more_than_is_left_closes_without_time_to_finish() {
+        // 105 minutes, then 15 to finish; 66 used, then 105 taken away.
+        let limits = limits(vec![group("Games", 105, 15)]);
+        let mut ledger = Ledger::new(day(1));
+        ledger.add("Games", minutes(66));
+        ledger.set_less([("Games".to_owned(), minutes(105))].into());
+        let review = ledger.review(&limits, &active(&["Games"]));
+        assert_eq!(
+            review.notices,
+            vec![Notice::LimitReached {
+                group: "Games".into(),
+                grace_minutes: 0
+            }]
+        );
         assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
 

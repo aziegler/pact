@@ -7,13 +7,18 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.PowerManager
+import android.provider.Browser
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import uniffi.pact_android.PactAgent
 import uniffi.pact_android.Phone
 import uniffi.pact_android.Screen
+import uniffi.pact_android.siteOf
 
 /**
  * Runs Pact. Android keeps an accessibility service running for as long as
@@ -136,6 +141,96 @@ class PactService : AccessibilityService() {
         return active ?: lastPackage
     }
 
+    /** The site the limit page was last opened for, and when. */
+    private var pageFor = ""
+    private var pageAt = 0L
+
+    /** The browser whose site is remembered, and that site. */
+    private var siteBrowser = ""
+    private var site: String? = null
+    private var frontAt = 0L
+    private var front = ""
+
+    /**
+     * What's in front, as Pact counts it: the site in a browser's address
+     * bar, such as `youtube.com`, or else the app. When the address bar
+     * can't be seen, as with a full-screen video, the browser's last site
+     * carries on.
+     */
+    @Synchronized
+    private fun frontProgram(): String {
+        val now = SystemClock.elapsedRealtime()
+        if (now - frontAt < FRONT_MS) return front
+        frontAt = now
+        val app = frontApp()
+        front = if (app in BROWSERS) {
+            when (val bar = runCatching { addressBar(app) }.getOrNull()) {
+                null -> if (siteBrowser == app) site ?: app else app
+                else -> {
+                    siteBrowser = app
+                    site = siteOf(bar)
+                    site ?: app
+                }
+            }
+        } else {
+            siteBrowser = ""
+            site = null
+            app
+        }
+        return front
+    }
+
+    /**
+     * What the browser's address bar shows, or null when it isn't on
+     * screen. While someone types in it, what they type isn't a site: the
+     * last one carries on. Web pages aren't searched, only the browser's
+     * own views.
+     */
+    private fun addressBar(app: String): String? {
+        // The browser's windows: a menu or tip in front is a window of its own.
+        val roots = windows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .mapNotNull { it.root }
+            .filter { it.packageName?.toString() == app }
+            .ifEmpty { listOfNotNull(rootInActiveWindow).filter { it.packageName?.toString() == app } }
+        val ids = setOf("$app:id/url_bar", "$app:id/mozac_browser_toolbar_url_view", FIREFOX_URL)
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addAll(roots)
+        var seen = 0
+        while (queue.isNotEmpty() && seen < MAX_NODES) {
+            val node = queue.removeFirst()
+            seen++
+            if (node.viewIdResourceName in ids) {
+                if (node.isFocused) return null
+                val shown = node.text?.toString()?.takeIf { it.isNotBlank() }
+                    ?: node.contentDescription?.toString()
+                return shown ?: ""
+            }
+            if (node.className?.toString() == WEB_PAGE) continue
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Opens `page` in `browser`, in place of the site in front. Chrome reuses
+     * the tab it opened for Pact last time; the site's own tab stays open
+     * behind it.
+     */
+    private fun showPage(browser: String, page: String): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(page))
+            .setPackage(browser)
+            .putExtra(Browser.EXTRA_APPLICATION_ID, packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // Shown at once: the next look at the screen finds the page.
+        frontAt = 0L
+        return runCatching { startActivity(intent) }
+            .onFailure { Log.w(TAG, "could not open the limit page", it) }
+            .isSuccess
+    }
+
     private inner class Bridge : Phone {
         override fun screen(): Screen {
             val power = getSystemService(PowerManager::class.java)
@@ -145,15 +240,28 @@ class PactService : AccessibilityService() {
                 return Screen("", IDLE_WHEN_OFF)
             }
             val app = frontApp()
-            return Screen(if (apps.counts(app)) app else "", 0uL)
+            return Screen(if (apps.counts(app)) frontProgram() else "", 0uL)
         }
 
-        override fun sendHome(app: String): Boolean {
+        override fun sendHome(app: String, page: String?): Boolean {
             if (apps.neverClosed(app)) return false
-            if (frontApp() == app) {
-                return performGlobalAction(GLOBAL_ACTION_HOME)
+            if (frontProgram() != app) return true
+            val browser = frontApp()
+            if (page != null && browser in BROWSERS && browser != app) {
+                val since = SystemClock.elapsedRealtime() - pageAt
+                when {
+                    // Opened a moment ago: give the browser time to show it.
+                    pageFor == app && since < PAGE_WAIT_MS -> return true
+                    // The browser kept the site in front: leave it instead.
+                    pageFor == app && since < PAGE_AGAIN_MS -> {}
+                    showPage(browser, page) -> {
+                        pageFor = app
+                        pageAt = SystemClock.elapsedRealtime()
+                        return true
+                    }
+                }
             }
-            return true
+            return performGlobalAction(GLOBAL_ACTION_HOME)
         }
 
         override fun notify(text: String, label: String?, url: String?) {
@@ -170,5 +278,22 @@ class PactService : AccessibilityService() {
         private const val TICK_MS = 1000L
         private const val CHECK_MS = 60_000L
         private const val IDLE_WHEN_OFF = 86_400uL
+        private const val FRONT_MS = 500L
+        private const val PAGE_WAIT_MS = 3_000L
+        private const val PAGE_AGAIN_MS = 15_000L
+        private const val MAX_NODES = 600
+        private const val WEB_PAGE = "android.webkit.WebView"
+        /** Firefox's address bar, a Compose view named by its test tag. */
+        private const val FIREFOX_URL = "ADDRESSBAR_URL_BOX"
+        /** Browsers whose address bar Pact reads: Chrome and Firefox. */
+        private val BROWSERS = setOf(
+            "com.android.chrome",
+            "com.chrome.beta",
+            "com.chrome.dev",
+            "com.chrome.canary",
+            "org.mozilla.firefox",
+            "org.mozilla.firefox_beta",
+            "org.mozilla.fenix",
+        )
     }
 }

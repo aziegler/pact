@@ -32,6 +32,7 @@ const MAX_DAYS_PER_REPORT: usize = 31;
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/limit", get(crate::limit_page::page))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))

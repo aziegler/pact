@@ -473,19 +473,26 @@ impl<P: Platform> Agent<P> {
         let whole = if night { 0 } else { whole };
 
         let idle_limit = u64::from(limits.idle_minutes) * 60;
+        // Pact's own site, where the "limit reached" page and "More time…"
+        // are, is never counted or closed.
+        let own_site = self.own_site();
+        let not_pact = |exe: &str| own_site.as_deref() != Some(exe);
         let on_screen: Vec<String> = self
             .platform
             .samples()
             .into_iter()
             .filter(|sample| sample.idle_seconds < idle_limit)
             .map(|sample| sample.foreground_exe)
-            .filter(|exe| !exe.is_empty())
+            .filter(|exe| !exe.is_empty() && not_pact(exe))
             .collect();
-        let processes = if limits.groups.is_empty() && limits.others.is_none() {
+        let processes: Vec<Process> = if limits.groups.is_empty() && limits.others.is_none() {
             Vec::new()
         } else {
             self.platform.processes()
-        };
+        }
+        .into_iter()
+        .filter(|p| not_pact(&p.exe))
+        .collect();
         let mut active: BTreeSet<String> = limits
             .groups
             .iter()
@@ -550,10 +557,14 @@ impl<P: Platform> Agent<P> {
             if targets.is_empty() {
                 continue;
             }
-            let failed: Vec<String> = targets
+            let closing: Vec<(&Process, Option<String>)> = targets
                 .into_iter()
-                .filter(|process| !self.platform.terminate(process))
-                .map(|process| process.exe.clone())
+                .map(|process| (process, self.limit_page(name, &process.exe)))
+                .collect();
+            let failed: Vec<String> = closing
+                .into_iter()
+                .filter(|(process, page)| !self.platform.close(process, page.as_deref()))
+                .map(|(process, _)| process.exe.clone())
                 .collect();
             let quiet = self
                 .close_notices
@@ -865,6 +876,29 @@ impl<P: Platform> Agent<P> {
             label: "Later tonight…".to_owned(),
             url: format!("{base}/?user={owner}&more={}", query_value(NIGHT_DELAY)),
         })
+    }
+
+    /// The site the server is on, as phones report sites.
+    fn own_site(&self) -> Option<String> {
+        pact_core::site_of(self.server.as_ref()?.base())
+    }
+
+    /// The dashboard's page saying `program` is closed because `group`'s
+    /// limit is used up, with "More time…" when the owner can take some.
+    /// It needs no sign-in.
+    fn limit_page(&self, group: &str, program: &str) -> Option<String> {
+        let base = self.server.as_ref()?.base().trim_end_matches('/');
+        let mut url = format!(
+            "{base}/limit?group={}&site={}",
+            query_value(group),
+            query_value(program)
+        );
+        if self.state.offers_more_time()
+            && let Some(owner) = self.state.owner
+        {
+            url.push_str(&format!("&user={owner}"));
+        }
+        Some(url)
     }
 
     fn more_time_link(&self, group: Option<&str>) -> Option<Link> {

@@ -28,6 +28,15 @@ pub trait Platform {
     /// Closes a program. Returns whether that worked or was under way.
     fn terminate(&mut self, process: &Process) -> bool;
 
+    /// Closes a program whose group's limit is used up. Where the program is
+    /// a site in a browser, a platform can instead open `page`, the
+    /// dashboard's "limit reached" page, in its place, so the browser stays
+    /// usable for other sites.
+    fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+        let _ = page;
+        self.terminate(process)
+    }
+
     /// Shows a message to whoever is using the device, without waiting.
     fn notify(&mut self, text: &str);
 

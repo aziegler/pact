@@ -8,6 +8,7 @@ pub mod sample;
 pub mod schedule;
 #[cfg(feature = "signing")]
 pub mod signed;
+pub mod site;
 
 /// Key types, re-exported so other crates needn't depend on the crypto crate.
 #[cfg(feature = "signing")]
@@ -30,3 +31,4 @@ pub use signed::{
     sign_config, sign_release, sign_removal, signing_key_from_text, signing_key_to_text,
     verify_config, verify_release, verify_removal,
 };
+pub use site::{covers, site_of};

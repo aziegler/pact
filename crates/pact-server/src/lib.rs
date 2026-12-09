@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod limit_page;
 pub mod push;
 pub mod throttle;
 pub mod web;

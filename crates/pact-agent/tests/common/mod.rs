@@ -18,6 +18,8 @@ pub struct Fake {
     pub notices: Vec<String>,
     pub links: Vec<Link>,
     pub locks: u32,
+    /// What `close` was given: the program, and the page to show instead.
+    pub closed_with: Vec<(String, Option<String>)>,
 }
 
 impl Fake {
@@ -55,6 +57,12 @@ impl Platform for Fake {
             self.on_screen = None;
         }
         true
+    }
+
+    fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+        self.closed_with
+            .push((process.exe.clone(), page.map(str::to_owned)));
+        self.terminate(process)
     }
 
     fn notify(&mut self, text: &str) {

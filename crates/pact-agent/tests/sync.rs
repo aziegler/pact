@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Fake, temp_dir};
@@ -95,6 +96,17 @@ impl Server {
             response.status()
         );
         response.body_mut().read_json().unwrap_or(Value::Null)
+    }
+
+    /// A page, without signing in.
+    fn get_text(&self, path: &str) -> String {
+        let mut response = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .call()
+            .unwrap();
+        assert!(response.status().is_success(), "GET {path}");
+        response.body_mut().read_to_string().unwrap()
     }
 }
 
@@ -231,6 +243,70 @@ fn limit_messages_link_to_more_time_for_the_owner() {
     assert_eq!(
         link.url,
         format!("{}/?user={owner}&more=Big%20games", server.base)
+    );
+}
+
+#[test]
+fn a_site_over_its_limit_gets_the_limit_page_and_pacts_own_site_never_counts() {
+    let server = Server::start();
+    // The test server's site is 127.0.0.1, listed here to show it's ignored.
+    let rules = json!({
+        "night": {"windows": [], "warn_minutes": [15], "relock_seconds": 60},
+        "limits": {"groups": [{
+            "name": "Video", "apps": ["music.youtube.com", "127.0.0.1"],
+            "daily_minutes": 0, "grace_minutes": 0
+        }]}
+    });
+    server.call("PUT", "/api/config", Some(rules));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "Phone"})));
+    let owner = server.call("GET", "/api/devices", None)[0]["user_id"]
+        .as_i64()
+        .unwrap();
+
+    let paths = Paths::new(temp_dir("site"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": device["token"]}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths, server.public, options);
+    until(&mut agent, "rules and the owner", |a| {
+        a.rules_version() == 1 && a.state().owner == Some(owner)
+    });
+
+    agent.platform().showing("127.0.0.1");
+    for _ in 0..3 {
+        agent.tick();
+        thread::sleep(Duration::from_millis(400));
+    }
+    assert!(agent.platform().closed_with.is_empty());
+    assert!(!agent.state().ledger.apps.contains_key("127.0.0.1"));
+
+    agent.platform().on_screen = None;
+    agent.platform().running.clear();
+    agent.platform().showing("youtube.com");
+    until(&mut agent, "the site closed", |a| {
+        !a.platform().closed_with.is_empty()
+    });
+    assert_eq!(
+        agent.platform().closed_with[0],
+        (
+            "youtube.com".to_owned(),
+            Some(format!(
+                "{}/limit?group=Video&site=youtube.com&user={owner}",
+                server.base
+            ))
+        )
+    );
+    let page = server.get_text(&format!("/limit?group=Video&site=youtube.com&user={owner}"));
+    assert!(page.contains("<b>youtube.com</b> is closed"), "{page}");
+    assert!(
+        page.contains(&format!("/?user={owner}&amp;more=Video")),
+        "{page}"
     );
 }
 

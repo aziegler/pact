@@ -41,9 +41,10 @@ pub struct Screen {
 #[uniffi::export(callback_interface)]
 pub trait Phone: Send + Sync {
     fn screen(&self) -> Screen;
-    /// Leaves `app` if it's in front, back to the home screen. Says whether
-    /// it could.
-    fn send_home(&self, app: String) -> bool;
+    /// Leaves `app` if it's in front, back to the home screen. For a site
+    /// in a browser, opens `page` in that browser instead, when given. Says
+    /// whether it could.
+    fn send_home(&self, app: String, page: Option<String>) -> bool;
     /// A message, with a button opening `url` when there is one.
     fn notify(&self, text: String, label: Option<String>, url: Option<String>);
     fn lock(&self);
@@ -72,7 +73,12 @@ impl Platform for Bridge {
     }
 
     fn terminate(&mut self, process: &Process) -> bool {
-        self.0.send_home(process.exe.clone())
+        self.0.send_home(process.exe.clone(), None)
+    }
+
+    fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+        self.0
+            .send_home(process.exe.clone(), page.map(str::to_owned))
     }
 
     fn notify(&mut self, text: &str) {
@@ -214,6 +220,13 @@ pub fn status(dir: String) -> String {
         Ok(key) => pact_agent::status_text(&paths(&dir), &key),
         Err(error) => error.to_string(),
     }
+}
+
+/// The site in what a browser's address bar shows, such as `youtube.com`
+/// for `https://m.youtube.com/watch?v=…`; `None` when it shows no site.
+#[uniffi::export]
+pub fn site_of(address: String) -> Option<String> {
+    pact_core::site_of(&address)
 }
 
 /// The build, for the app's About line.
