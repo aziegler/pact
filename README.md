@@ -136,7 +136,7 @@ from … to …".
 #### Automatic updates
 
 Windows (both installs) and Android update themselves. About a minute after
-starting, then every 6 hours, they fetch `/downloads/release.signed.json`
+starting, then every 5 minutes, they fetch `/downloads/release.signed.json`
 from the server: the list of the newest build's programs, with each file's
 size and SHA-256. A device takes a build only if:
 

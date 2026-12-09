@@ -31,7 +31,9 @@ pub fn release_key() -> Option<VerifyingKey> {
 /// Where the list is, on the server.
 const LIST: &str = "downloads/release.signed.json";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// The list is a small file, and checking only downloads programs when
+/// there is a newer build: often enough that a fix arrives within minutes.
+const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// Larger than any program here; a list can't make it fill the disk.
 const MAX_SIZE: u64 = 200_000_000;
