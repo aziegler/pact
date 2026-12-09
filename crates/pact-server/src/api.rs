@@ -1168,6 +1168,16 @@ async fn device_report(
                 && seconds < stored
                 && day.recounts == 0
             {
+                // Said once per group and day: a device that lost its count
+                // reports less every minute until it catches up.
+                let said: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM events WHERE device_id = ?1 AND message LIKE ?2)",
+                    params![device.id, format!("{group} on {day_text} went down from %")],
+                    |row| row.get(0),
+                )?;
+                if said {
+                    continue;
+                }
                 let message = format!(
                     "{group} on {day_text} went down from {} to {} minutes",
                     stored / 60,

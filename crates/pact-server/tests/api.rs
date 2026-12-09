@@ -593,6 +593,17 @@ async fn reports_store_usage_and_events_and_flag_problems() {
     .await;
     let (_, usage, _) = t.call("GET", "/api/usage", Some(&him), None).await;
     assert_eq!(usage[0]["seconds"], 1800, "the higher count is kept");
+    // Still lower a minute later, as while a device catches up: said once.
+    t.call(
+        "POST",
+        "/api/device/report",
+        Some(&device),
+        Some(json!({
+            "device_time": now + 3 * 3600,
+            "usage": [{"day": today, "seconds": {"Games": 660}}]
+        })),
+    )
+    .await;
 
     let (_, events, _) = t.call("GET", "/api/events", Some(&him), None).await;
     let messages: Vec<&str> = events
