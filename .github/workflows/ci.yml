@@ -158,11 +158,24 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+      # Runs can finish out of order: a push's run must not deploy over the
+      # newer push that finished first.
+      - name: Still the newest commit
+        id: newest
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main is now at $head: not deploying $GITHUB_SHA over it"
+          fi
       - uses: actions/download-artifact@v8
+        if: steps.newest.outputs.deploy == 'true'
         with:
           name: pact-server
           path: out
       - name: SSH access
+        if: steps.newest.outputs.deploy == 'true'
         env:
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
@@ -172,6 +185,7 @@ jobs:
           chmod 0600 ~/.ssh/deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
       - name: Upload, switch and check
+        if: steps.newest.outputs.deploy == 'true'
         env:
           HOST: ${{ vars.DEPLOY_HOST }}
         run: |
