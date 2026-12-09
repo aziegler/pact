@@ -468,6 +468,11 @@ Android keeps running from boot while it's on. That lets it:
 
 - see which app is in front (by package name, such as
   `com.google.android.youtube`: that's what goes in a group's apps)
+- in Chrome and Firefox, see which site is open, from the address bar: only
+  the site's domain is kept, such as `youtube.com` for
+  `music.youtube.com/watch?v=…` (or `bbc.co.uk` for `www.bbc.co.uk/news`),
+  never the rest of the address. It counts in place of the browser, so a
+  group can list sites next to programs. Pact's own site is never counted
 - go back to the home screen when a group's limit is reached
 - lock the phone at night
 - show warnings as notifications, with "More time…" and "Later tonight…"
@@ -616,9 +621,18 @@ After a push that changes the device programs, once it's deployed:
 - **Android:** Pact can't list other apps' processes, so "counted whenever
   open" groups count only while the app is in front. It can be uninstalled or
   switched off in Accessibility like any app; both show on the dashboard (a
-  stop, then silence). Websites in phone browsers aren't seen yet.
-- **Websites:** budgets only see programs, so YouTube or Crunchyroll in a browser
-  count as the browser. That needs the browser extension.
+  stop, then silence).
+- **Websites:** only Chrome and Firefox on Android report sites. Other phone
+  browsers, and every browser on PCs, count as the browser. On the phone,
+  browsing a site counts as that site, not the browser: a group listing only
+  `com.android.chrome` no longer counts time spent on sites. If a browser
+  update moves the address bar, that browser counts as itself again until
+  Pact is updated. When a site's limit is used up, the browser opens a
+  "Limit reached" page from the server (`/limit`, no sign-in needed) in place
+  of the site, with "More time…" if he has allowance left; other sites keep
+  working. The site's tab stays open behind it, and going back to it opens
+  the page again. If the browser doesn't show the page within 3 seconds,
+  the phone goes back to the home screen instead.
 - **Usage file:** an administrator can reset today's totals by editing
   `state.json` while the service is stopped. The server keeps the highest count
   it has seen and shows the drop as a problem, but the PC goes on from the
