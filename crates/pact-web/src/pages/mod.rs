@@ -1,4 +1,5 @@
 mod account;
+mod device_picker;
 mod devices;
 mod history;
 mod overview;

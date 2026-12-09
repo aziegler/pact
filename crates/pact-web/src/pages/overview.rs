@@ -1,10 +1,11 @@
 //! Today: minutes per group, how the devices are doing, recent events.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
 use pact_core::{Limits, NIGHT_DELAY};
 
+use super::device_picker::{DevicePicker, chosen};
 use super::programs::ProgramList;
 use crate::api::{
     self, Allowance, AppRow, ConfigView, Created, Device, Event, Extension, UsageRow,
@@ -19,18 +20,27 @@ const CLOCK_TOLERANCE: i64 = 5 * 60;
 #[component]
 pub fn Overview() -> Element {
     let user = use_viewing().id();
-    let config = use_resource(move || api::config_of(user));
+    let config = use_resource(move || async move {
+        let config = api::config_of(user).await?;
+        let owned: BTreeSet<String> = api::get::<Vec<Device>>("/api/devices")
+            .await?
+            .into_iter()
+            .filter(|d| !d.revoked && d.user_id == Some(user))
+            .map(|d| d.name)
+            .collect();
+        Ok::<_, api::ApiError>((config, owned))
+    });
     match &*config.read() {
         None => rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => rsx! { Failure { error: error.clone() } },
-        Some(Ok(config)) => {
+        Some(Ok((config, owned))) => {
             let config = config.clone();
             rsx! {
                 div { class: "grid",
-                    TodayCard { config: config.clone() }
+                    TodayCard { config: config.clone(), owned: owned.clone() }
                     DevicesCard { user, current: config.as_ref().map(|c| c.version) }
                 }
-                ProgramsToday { config: config.clone() }
+                ProgramsToday { config: config.clone(), owned: owned.clone() }
                 EventsCard { user }
             }
         }
@@ -38,7 +48,7 @@ pub fn Overview() -> Element {
 }
 
 #[component]
-fn TodayCard(config: Option<ConfigView>) -> Element {
+fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
     let viewing = use_viewing();
     let user = viewing.id();
     let me = use_me();
@@ -70,7 +80,18 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
         Some(Ok(data)) => data.clone(),
     };
-    let used = totals(&rows);
+    // The person's devices, plus any with usage today (removed or moved since).
+    let devices: BTreeSet<String> = rows
+        .iter()
+        .map(|row| row.device.clone())
+        .chain(owned)
+        .collect();
+    let selected = chosen(&devices);
+    let shown: Vec<UsageRow> = rows
+        .into_iter()
+        .filter(|row| selected.as_ref().is_none_or(|name| &row.device == name))
+        .collect();
+    let used = totals(&shown);
     let mut extra: BTreeMap<String, i32> = BTreeMap::new();
     for e in &extensions {
         *extra.entry(e.group.clone()).or_default() += e.minutes;
@@ -89,8 +110,17 @@ fn TodayCard(config: Option<ConfigView>) -> Element {
 
     rsx! {
         section { class: "card",
-            h2 { "Today" }
-            p { class: "muted", "Since {day_starts}, across {whose} devices." }
+            div { class: "title-row",
+                h2 { "Today" }
+                DevicePicker { devices }
+            }
+            if let Some(device) = &selected {
+                p { class: "muted",
+                    "Since {day_starts}, on {device} only. Limits count all {whose} devices together."
+                }
+            } else {
+                p { class: "muted", "Since {day_starts}, across {whose} devices." }
+            }
             if items.is_empty() {
                 p { class: "muted", "No groups yet. Add some under Rules." }
             }
@@ -344,7 +374,7 @@ fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra
 }
 
 #[component]
-fn ProgramsToday(config: Option<ConfigView>) -> Element {
+fn ProgramsToday(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
     let user = use_viewing().id();
     let limits = config.map(|c| c.rules.limits).unwrap_or_default();
     let today = budget_today(&limits);
@@ -352,14 +382,27 @@ fn ProgramsToday(config: Option<ConfigView>) -> Element {
         api::get::<Vec<AppRow>>(&format!("/api/apps?from={today}&to={today}&user={user}")).await
     });
     match &*apps.read() {
-        Some(Ok(rows)) => rsx! {
+        Some(Ok(rows)) => {
+            let devices: BTreeSet<String> = rows
+                .iter()
+                .map(|row| row.device.clone())
+                .chain(owned)
+                .collect();
+            let selected = chosen(&devices);
+            let rows: Vec<AppRow> = rows
+                .iter()
+                .filter(|row| selected.as_ref().is_none_or(|name| &row.device == name))
+                .cloned()
+                .collect();
+            rsx! {
             ProgramList {
                 title: "Programs today",
-                rows: rows.clone(),
+                rows,
                 limits: limits.clone(),
                 per_day: false,
             }
-        },
+            }
+        }
         Some(Err(error)) => rsx! { Failure { error: error.clone() } },
         None => rsx! {},
     }

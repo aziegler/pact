@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{Days, NaiveDate};
 use dioxus::prelude::*;
 
+use super::device_picker::{DevicePicker, chosen};
 use super::programs::ProgramList;
 use crate::api::{self, AppRow, UsageRow};
 use crate::util::{budget_today, duration, short_day};
@@ -34,8 +35,6 @@ pub fn History() -> Element {
             .collect();
         Ok::<_, api::ApiError>((limits, from, rows, apps, owned))
     });
-    // None shows every device added up.
-    let mut device = use_signal(|| None::<String>);
     let (limits, from, rows, apps, owned) = match &*data.read() {
         None => return rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
@@ -53,7 +52,7 @@ pub fn History() -> Element {
         .chain(apps.iter().map(|row| row.device.clone()))
         .chain(owned)
         .collect();
-    let selected = device().filter(|name| devices.contains(name));
+    let selected = chosen(&devices);
 
     // Seconds per group and day, for the chosen device or all of them.
     let mut per_group: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
@@ -81,22 +80,7 @@ pub fn History() -> Element {
     rsx! {
         div { class: "title-row",
             h1 { "Last {DAYS} days" }
-            if devices.len() > 1 {
-                label { class: "inline",
-                    "Device"
-                    select {
-                        value: selected.clone().unwrap_or_default(),
-                        onchange: move |e| {
-                            let value = e.value();
-                            device.set((!value.is_empty()).then_some(value));
-                        },
-                        option { value: "", "All devices" }
-                        for name in devices.iter() {
-                            option { key: "{name}", value: "{name}", "{name}" }
-                        }
-                    }
-                }
-            }
+            DevicePicker { devices: devices.clone() }
         }
         if groups.is_empty() {
             p { class: "muted", "Nothing to show yet." }

@@ -50,6 +50,8 @@ pub struct Viewing {
     pub people: Signal<Vec<Me>>,
     /// A group to offer more time for, from a notification's link.
     pub more: Signal<Option<String>>,
+    /// The device Today and History show; None for all of them.
+    pub device: Signal<Option<String>>,
 }
 
 impl Viewing {
@@ -136,6 +138,7 @@ fn Shell() -> Element {
         user: Signal::new(my_id),
         people: Signal::new(Vec::new()),
         more: Signal::new(None),
+        device: Signal::new(None),
     });
     // Links from notifications: `?user=ID&more=GROUP`, used once.
     let mut link: OpenedWith = use_context();
