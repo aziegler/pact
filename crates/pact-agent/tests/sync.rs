@@ -247,9 +247,10 @@ fn limit_messages_link_to_more_time_for_the_owner() {
 }
 
 #[test]
-fn a_site_over_its_limit_gets_the_limit_page_and_pacts_own_site_never_counts() {
+fn a_site_over_its_limit_gets_the_limit_page_and_pacts_own_site_is_only_recorded() {
     let server = Server::start();
-    // The test server's site is 127.0.0.1, listed here to show it's ignored.
+    // The test server's site is 127.0.0.1, listed here to show it never
+    // counts toward a group.
     let rules = json!({
         "night": {"windows": [], "warn_minutes": [15], "relock_seconds": 60},
         "limits": {"groups": [{
@@ -279,12 +280,21 @@ fn a_site_over_its_limit_gets_the_limit_page_and_pacts_own_site_never_counts() {
     });
 
     agent.platform().showing("127.0.0.1");
-    for _ in 0..3 {
+    for _ in 0..6 {
         agent.tick();
         thread::sleep(Duration::from_millis(400));
     }
     assert!(agent.platform().closed_with.is_empty());
-    assert!(!agent.state().ledger.apps.contains_key("127.0.0.1"));
+    assert_eq!(agent.state().ledger.used("Video"), 0);
+    // Recorded on its own, for History.
+    assert!(
+        agent
+            .state()
+            .ledger
+            .apps
+            .get("127.0.0.1")
+            .is_some_and(|&s| s > 0)
+    );
 
     agent.platform().on_screen = None;
     agent.platform().running.clear();

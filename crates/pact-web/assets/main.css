@@ -12,6 +12,9 @@
   --ok: #2f6f5e;
   --ok-soft: #e3efea;
   --bar: #6aa595;
+  --site: #3f6fb0;
+  --app: #9a5aa8;
+  --program: #2f6f5e;
   --radius: 10px;
   color-scheme: light;
 }
@@ -31,6 +34,9 @@
     --ok: #7cc2ad;
     --ok-soft: #23352f;
     --bar: #5e9e8c;
+    --site: #86aee6;
+    --app: #cf9ad9;
+    --program: #7cc2ad;
     color-scheme: dark;
   }
 }
@@ -232,6 +238,15 @@ button.link.danger { color: var(--warn); }
 .track.thin { height: 6px; }
 ul.programs { list-style: none; margin: 0 0 0.5rem; padding: 0; }
 ul.programs li { margin: 0.6rem 0; }
+/* Websites, phone apps and computer programs: an icon and a bar color each. */
+.kind-icon { vertical-align: -2px; margin-right: 0.35rem; flex: none; }
+.kind-icon.site { color: var(--site); }
+.kind-icon.app { color: var(--app); }
+.kind-icon.program { color: var(--program); }
+ul.programs li.site .bar { background: var(--site); }
+ul.programs li.app .bar { background: var(--app); }
+.kinds { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; margin: -0.25rem 0 0.5rem; }
+.kind-key { display: inline-flex; align-items: center; }
 
 ul.plain, ul.events, ul.changes { list-style: none; margin: 0; padding: 0; }
 .device { display: flex; flex-wrap: wrap; gap: 0.4rem 0.6rem; align-items: center; padding: 0.4rem 0; }

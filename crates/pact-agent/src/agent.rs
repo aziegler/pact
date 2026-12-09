@@ -474,17 +474,18 @@ impl<P: Platform> Agent<P> {
 
         let idle_limit = u64::from(limits.idle_minutes) * 60;
         // Pact's own site, where the "limit reached" page and "More time…"
-        // are, is never counted or closed.
+        // are, never counts toward a group and is never closed. Its time is
+        // only recorded, to show in History.
         let own_site = self.own_site();
         let not_pact = |exe: &str| own_site.as_deref() != Some(exe);
-        let on_screen: Vec<String> = self
+        let (on_screen, pact_on_screen): (Vec<String>, Vec<String>) = self
             .platform
             .samples()
             .into_iter()
             .filter(|sample| sample.idle_seconds < idle_limit)
             .map(|sample| sample.foreground_exe)
-            .filter(|exe| !exe.is_empty() && not_pact(exe))
-            .collect();
+            .filter(|exe| !exe.is_empty())
+            .partition(|exe| not_pact(exe));
         let processes: Vec<Process> = if limits.groups.is_empty() && limits.others.is_none() {
             Vec::new()
         } else {
@@ -515,7 +516,11 @@ impl<P: Platform> Agent<P> {
         }
         // Per program: whatever is in use, and programs of groups counted
         // whenever open. Nothing else that merely runs in the background.
-        let mut programs: BTreeSet<&str> = on_screen.iter().map(String::as_str).collect();
+        let mut programs: BTreeSet<&str> = on_screen
+            .iter()
+            .chain(&pact_on_screen)
+            .map(String::as_str)
+            .collect();
         for group in limits
             .groups
             .iter()

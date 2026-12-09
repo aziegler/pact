@@ -64,6 +64,44 @@ pub fn site_of(address: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a recorded name stands for, to tell them apart on the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A website, such as `youtube.com`.
+    Site,
+    /// A phone app, named by its package, such as `com.whatsapp`.
+    App,
+    /// A computer program, such as `league.exe` or `firefox-bin`.
+    Program,
+}
+
+/// Top-level domains phone packages start with, besides countries' (`fr.`).
+const PACKAGE_STARTS: [&str; 9] = [
+    "com", "org", "net", "edu", "gov", "info", "biz", "air", "app",
+];
+
+/// Sites are recorded as their domain, which is what `site_of` gives back
+/// for them. Phone packages are written the other way round, starting with
+/// a top-level domain (`com.`, `org.`, `fr.`), which a site's domain almost
+/// never does. (Any word can be a top-level domain now, `youtube.` too, so
+/// only the usual ones count.)
+pub fn kind_of(name: &str) -> Kind {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") || !lower.contains('.') {
+        return Kind::Program;
+    }
+    let first = lower.split('.').next().unwrap_or_default();
+    let country = first.len() == 2
+        && first.bytes().all(|b| b.is_ascii_alphabetic())
+        && psl::suffix(first.as_bytes()).is_some_and(|s| s.is_known());
+    let reversed = country || PACKAGE_STARTS.contains(&first);
+    if !reversed && site_of(&lower).as_deref() == Some(lower.as_str()) {
+        Kind::Site
+    } else {
+        Kind::App
+    }
+}
+
 /// Whether `entry`, a program or site in a group, covers `exe`, what a
 /// device reports. Program names must match exactly, ignoring case; a site
 /// stands for its whole domain, so `music.youtube.com` covers `youtube.com`.
@@ -127,5 +165,31 @@ mod tests {
         assert!(!covers("Code.exe", "Visual Studio Code.exe"));
         assert!(!covers("game.exe", "x.game.exe"));
         assert!(covers("vlc", "VLC"));
+    }
+
+    #[test]
+    fn sites_apps_and_programs_are_told_apart() {
+        for site in [
+            "youtube.com",
+            "bbc.co.uk",
+            "service-public.gouv.fr",
+            "127.0.0.1",
+        ] {
+            assert_eq!(kind_of(site), Kind::Site, "{site}");
+        }
+        for app in [
+            "com.whatsapp",
+            "com.android.chrome",
+            "com.google.android.youtube",
+            "air.com.midjiwan.polytopia",
+            "org.thoughtcrime.securesms",
+            "fr.lemonde.app",
+            "com.netflix",
+        ] {
+            assert_eq!(kind_of(app), Kind::App, "{app}");
+        }
+        for program in ["league.exe", "Firefox.EXE", "firefox-bin", "steam"] {
+            assert_eq!(kind_of(program), Kind::Program, "{program}");
+        }
     }
 }

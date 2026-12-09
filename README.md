@@ -302,8 +302,8 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 | Page | Shows |
 |---|---|
 | (top) | With more than one person, a row of names chooses whose rules and usage the pages show |
-| Today | Minutes per group against its limit, with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
-| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group, each with "Add to a group…" (saved by an approver, sent as a request by a member for their own rules) |
+| Today | Minutes per group against its limit (with a Device menu, as on History, to see one device; the choice carries over between the two pages), with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
+| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group (on Today too, each with an icon and color for a website, phone app or computer program), each with "Add to a group…" (saved by an approver, sent as a request by a member for their own rules) |
 | Rules | That person's night windows, budget groups and the budget for programs in no group. Removing a group asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
 | Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
 | Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
@@ -472,7 +472,8 @@ Android keeps running from boot while it's on. That lets it:
   the site's domain is kept, such as `youtube.com` for
   `music.youtube.com/watch?v=…` (or `bbc.co.uk` for `www.bbc.co.uk/news`),
   never the rest of the address. It counts in place of the browser, so a
-  group can list sites next to programs. Pact's own site is never counted
+  group can list sites next to programs. Pact's own site is recorded, to
+  show in History, but never counts toward a group and is never closed
 - go back to the home screen when a group's limit is reached
 - lock the phone at night
 - show warnings as notifications, with "More time…" and "Later tonight…"

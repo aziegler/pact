@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
-use pact_core::{Limits, OTHERS_GROUP, is_protected};
+use pact_core::{Kind, Limits, OTHERS_GROUP, is_protected, kind_of};
 
 use crate::api::{self, AppRow, Created, Saved};
 use crate::use_me;
@@ -88,10 +88,25 @@ pub fn ProgramList(
         "Not in a group".to_owned()
     };
     let loose_total: u64 = loose.iter().map(|p| p.seconds).sum();
+    // A key to the icons, for the kinds there are.
+    let kinds: Vec<Kind> = [Kind::Site, Kind::App, Kind::Program]
+        .into_iter()
+        .filter(|kind| list.iter().any(|p| kind_of(&p.name) == *kind))
+        .collect();
 
     rsx! {
         section { class: "card",
             h2 { "{title}" }
+            if kinds.len() > 1 {
+                p { class: "kinds muted small",
+                    for kind in kinds {
+                        span { key: "{kind_label(kind)}", class: "kind-key",
+                            KindIcon { kind }
+                            "{kind_label(kind)}"
+                        }
+                    }
+                }
+            }
             if list.is_empty() {
                 p { class: "muted", "Nothing recorded yet." }
             }
@@ -153,10 +168,14 @@ fn ProgramRow(
     add: Option<(i64, Vec<String>)>,
     #[props(default)] on_changed: EventHandler<()>,
 ) -> Element {
+    let kind = kind_of(&program.name);
     rsx! {
-        li {
+        li { class: kind_class(kind),
             div { class: "meter-label",
-                span { class: "name", "{program.name}" }
+                span { class: "name",
+                    KindIcon { kind }
+                    "{program.name}"
+                }
                 span {
                     "{duration(program.seconds)}"
                     if per_day {
@@ -175,6 +194,61 @@ fn ProgramRow(
             }
             if let Some((user, groups)) = add {
                 AddToGroup { program: program.name.clone(), user, groups, on_changed }
+            }
+        }
+    }
+}
+
+fn kind_class(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Site => "site",
+        Kind::App => "app",
+        Kind::Program => "program",
+    }
+}
+
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Site => "websites",
+        Kind::App => "phone apps",
+        Kind::Program => "computer programs",
+    }
+}
+
+/// A small globe, phone or screen, in the kind's color.
+#[component]
+fn KindIcon(kind: Kind) -> Element {
+    let title = match kind {
+        Kind::Site => "Website",
+        Kind::App => "Phone app",
+        Kind::Program => "Computer program",
+    };
+    rsx! {
+        svg {
+            class: "kind-icon {kind_class(kind)}",
+            view_box: "0 0 16 16",
+            width: "14",
+            height: "14",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.5",
+            stroke_linecap: "round",
+            role: "img",
+            "aria-label": title,
+            title { "{title}" }
+            match kind {
+                Kind::Site => rsx! {
+                    circle { cx: "8", cy: "8", r: "6.5" }
+                    path { d: "M1.5 8h13M8 1.5c1.9 2 2.8 4.1 2.8 6.5S9.9 12.5 8 14.5C6.1 12.5 5.2 10.4 5.2 8S6.1 3.5 8 1.5z" }
+                },
+                Kind::App => rsx! {
+                    rect { x: "4.5", y: "1.5", width: "7", height: "13", rx: "1.5" }
+                    path { d: "M7 12.2h2" }
+                },
+                Kind::Program => rsx! {
+                    rect { x: "1.5", y: "2.5", width: "13", height: "9", rx: "1" }
+                    path { d: "M5.5 14.5h5M8 11.5v3" }
+                },
             }
         }
     }

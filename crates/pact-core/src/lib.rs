@@ -31,4 +31,4 @@ pub use signed::{
     sign_config, sign_release, sign_removal, signing_key_from_text, signing_key_to_text,
     verify_config, verify_release, verify_removal,
 };
-pub use site::{covers, site_of};
+pub use site::{Kind, covers, kind_of, site_of};
