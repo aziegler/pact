@@ -1,6 +1,7 @@
 //! The Pact dashboard, running in the browser and talking to pact-server.
 
 mod api;
+mod names;
 mod pages;
 mod push;
 mod util;
@@ -159,6 +160,7 @@ fn Shell() -> Element {
             }
         }
     });
+    names::provide_names();
     let people = use_resource(|| async { api::get::<Vec<Me>>("/api/users").await });
     use_effect(move || {
         if let Some(Ok(list)) = &*people.read() {

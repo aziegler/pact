@@ -53,6 +53,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
         .route("/api/apps", get(get_apps))
+        .route("/api/names", get(get_names).put(put_name))
         .route("/api/events", get(get_events))
         .route("/api/push", get(list_push).post(subscribe_push))
         .route("/api/push/{id}", put(update_push).delete(delete_push))
@@ -971,6 +972,64 @@ async fn get_apps(
         )?
         .collect::<Result<_, _>>()?;
     Ok(Json(rows))
+}
+
+/// The longest name an approver can give.
+const MAX_LABEL: usize = 80;
+/// The longest raw name a label can be set for.
+const MAX_RAW_NAME: usize = 300;
+
+/// Every name devices have recorded, and the names approvers gave them.
+async fn get_names(State(state): State<Shared>, _: User) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let recorded: Vec<String> = db
+        .prepare("SELECT DISTINCT app FROM app_usage ORDER BY app COLLATE NOCASE")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let labels: serde_json::Map<String, Value> = db
+        .prepare("SELECT name, label FROM program_names")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, Value::String(row.get(1)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Json(json!({ "recorded": recorded, "labels": labels })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameChange {
+    name: String,
+    /// Empty goes back to the built-in name, or the raw one.
+    label: String,
+}
+
+/// Approvers only. Names are shared by the household, as the dashboard is.
+async fn put_name(
+    State(state): State<Shared>,
+    _: Approver,
+    Json(body): Json<NameChange>,
+) -> ApiResult<StatusCode> {
+    let name = body.name.trim();
+    let label = body.label.trim();
+    if name.is_empty() || name.chars().count() > MAX_RAW_NAME {
+        return Err(ApiError::BadRequest("unknown program name".into()));
+    }
+    if label.chars().count() > MAX_LABEL {
+        return Err(ApiError::BadRequest(format!(
+            "names are at most {MAX_LABEL} characters"
+        )));
+    }
+    let db = state.db();
+    if label.is_empty() {
+        db.execute("DELETE FROM program_names WHERE name = ?1", [name])?;
+    } else {
+        db.execute(
+            "INSERT INTO program_names (name, label) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET label = excluded.label",
+            [name, label],
+        )?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

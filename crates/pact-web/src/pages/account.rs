@@ -21,6 +21,9 @@ pub fn Account() -> Element {
                 TimeZone {}
             }
         }
+        if me.is_approver() {
+            crate::names::NamesCard {}
+        }
     }
 }
 

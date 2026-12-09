@@ -513,6 +513,23 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                     },
                 }
             }
+            {
+                // What the raw names stand for, where the dashboard names them.
+                let names: crate::names::Names = consume_context();
+                let shown: Vec<String> = group
+                    .apps
+                    .iter()
+                    .filter_map(|raw| {
+                        let label = names.label(raw);
+                        (label != *raw).then(|| format!("{raw}: {label}"))
+                    })
+                    .collect();
+                rsx! {
+                    if !shown.is_empty() {
+                        p { class: "muted small", {shown.join(" · ")} }
+                    }
+                }
+            }
             button { class: "link danger", onclick: move |_| confirming.set(true), "Remove this group" }
         }
     }

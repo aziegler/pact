@@ -1634,3 +1634,53 @@ async fn devices_get_the_household_time_zone_that_approvers_choose() {
     let (_, zone, _) = t.call("GET", "/api/time-zone", Some(&him), None).await;
     assert_eq!(zone["name"], "America/New_York");
 }
+
+#[tokio::test]
+async fn approvers_name_what_devices_record() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let pc = enrol(&t, &parent).await;
+    let body = json!({
+        "device_time": chrono::Utc::now().timestamp(),
+        "usage": [{"day": "2026-12-04", "seconds": {}, "apps": {"com.sbs.diet": 120, "league.exe": 60}}]
+    });
+    t.call("POST", "/api/device/report", Some(&pc), Some(body))
+        .await;
+
+    let name = |who: String, name: &str, label: &str| {
+        let t = &t;
+        let body = json!({ "name": name, "label": label });
+        async move { t.call("PUT", "/api/names", Some(&who), Some(body)).await.0 }
+    };
+    assert_eq!(
+        name(him.clone(), "com.sbs.diet", "Diet").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        name(parent.clone(), "com.sbs.diet", "Diet").await,
+        StatusCode::NO_CONTENT
+    );
+    // Names ignore case, and a new label replaces the old one.
+    assert_eq!(
+        name(parent.clone(), "COM.SBS.DIET", "Diet tracker").await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        name(parent.clone(), "league.exe", &"x".repeat(81)).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    let (status, names, _) = t.call("GET", "/api/names", Some(&him), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names["recorded"], json!(["com.sbs.diet", "league.exe"]));
+    assert_eq!(names["labels"], json!({"com.sbs.diet": "Diet tracker"}));
+
+    // An empty name goes back to the built-in one.
+    assert_eq!(
+        name(parent.clone(), "com.sbs.diet", " ").await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, names, _) = t.call("GET", "/api/names", Some(&him), None).await;
+    assert_eq!(names["labels"], json!({}));
+}

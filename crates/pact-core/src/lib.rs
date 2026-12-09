@@ -3,6 +3,7 @@
 
 pub mod budget;
 pub mod event;
+pub mod names;
 pub mod pairing;
 pub mod sample;
 pub mod schedule;
@@ -21,6 +22,7 @@ pub use budget::{
     OTHER_APPS, OTHERS_GROUP, Others, Review, is_protected,
 };
 pub use event::EventKind;
+pub use names::default_label;
 pub use sample::Sample;
 pub use schedule::{
     Config, ConfigError, Delay, NightWindow, Rules, Schedule, Warning, WarningTracker,

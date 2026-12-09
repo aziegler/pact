@@ -85,6 +85,13 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_at ON events (at);
 
+-- Names the dashboard shows for what devices record, set by approvers.
+-- Devices keep recording the raw name.
+CREATE TABLE IF NOT EXISTS program_names (
+    name  TEXT PRIMARY KEY COLLATE NOCASE,
+    label TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL

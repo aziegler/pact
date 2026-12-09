@@ -321,3 +321,12 @@ button.primary.danger { background: var(--warn); border-color: var(--warn); colo
 .program-group h3 { margin: 1rem 0 0.25rem; }
 .add-to-group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.2rem; }
 .add-to-group button { padding: 0.15rem 0.6rem; }
+
+/* Program names, on the Account page. */
+.names input[type="search"] { margin-bottom: 0.5rem; }
+.names-list li { margin: 0.35rem 0; }
+.name-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 0.5rem; align-items: center; }
+.name-row .raw { display: flex; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.name-row .raw code { font-size: 0.85em; }
+.name-row > span.small { grid-column: 1 / -1; }
+@media (max-width: 560px) { .name-row { grid-template-columns: 1fr auto; } .name-row .raw { grid-column: 1 / -1; } }

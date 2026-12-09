@@ -307,7 +307,7 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 | Rules | That person's night windows, budget groups and the budget for programs in no group. Removing a group asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
 | Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
 | Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
-| Account | Notifications for this browser, password change; for the approver, people and adding someone |
+| Account | Notifications for this browser, password change; for the approver, people and adding someone; the time zone; and program names: the readable name shown for each program, phone app or website recorded (built-in ones for common names, such as WhatsApp for `com.whatsapp`; devices and rules keep the raw name) |
 
 Pages work on a phone and follow the system's light or dark setting.
 

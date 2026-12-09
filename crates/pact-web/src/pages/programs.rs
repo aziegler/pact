@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 use pact_core::{Kind, Limits, OTHERS_GROUP, is_protected, kind_of};
 
 use crate::api::{self, AppRow, Created, Saved};
+use crate::names::use_names;
 use crate::use_me;
 use crate::util::duration;
 
@@ -169,12 +170,15 @@ fn ProgramRow(
     #[props(default)] on_changed: EventHandler<()>,
 ) -> Element {
     let kind = kind_of(&program.name);
+    let label = use_names().label(&program.name);
+    // The recorded name, for a name given to it.
+    let raw = (label != program.name).then(|| program.name.clone());
     rsx! {
         li { class: kind_class(kind),
             div { class: "meter-label",
-                span { class: "name",
+                span { class: "name", title: raw.clone(),
                     KindIcon { kind }
-                    "{program.name}"
+                    "{label}"
                 }
                 span {
                     "{duration(program.seconds)}"
@@ -217,7 +221,7 @@ fn kind_label(kind: Kind) -> &'static str {
 
 /// A small globe, phone or screen, in the kind's color.
 #[component]
-fn KindIcon(kind: Kind) -> Element {
+pub fn KindIcon(kind: Kind) -> Element {
     let title = match kind {
         Kind::Site => "Website",
         Kind::App => "Phone app",
