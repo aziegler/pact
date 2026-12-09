@@ -18,6 +18,7 @@ pub fn Account() -> Element {
             ChangePassword {}
             if me.is_approver() {
                 Users {}
+                TimeZone {}
             }
         }
     }
@@ -54,6 +55,72 @@ fn ChangePassword() -> Element {
                     input { r#type: "password", autocomplete: "new-password", value: "{new}", oninput: move |e| new.set(e.value()) }
                 }
                 button { r#type: "submit", class: "primary", disabled: new().chars().count() < 10, "Change" }
+            }
+            if let Some((ok, text)) = message() {
+                p { class: if ok { "success" } else { "error" }, "{text}" }
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+struct Zone {
+    name: String,
+}
+
+/// The household's time zone: every device tells local time by it, so
+/// changing the zone on a device moves neither night mode nor the limits.
+#[component]
+fn TimeZone() -> Element {
+    let mut current = use_resource(|| async {
+        let zone = api::get::<Zone>("/api/time-zone").await?;
+        let browser = document::eval("return Intl.DateTimeFormat().resolvedOptions().timeZone")
+            .join::<String>()
+            .await
+            .unwrap_or_default();
+        Ok::<_, api::ApiError>((zone.name, browser))
+    });
+    let mut typed = use_signal(String::new);
+    let mut message = use_signal(|| None::<(bool, String)>);
+    let save = move |name: String| async move {
+        match api::put::<_, Zone>("/api/time-zone", &Zone { name }).await {
+            Ok(zone) => {
+                message.set(Some((
+                    true,
+                    format!("Devices now use {}, within a minute.", zone.name),
+                )));
+                typed.set(String::new());
+                current.restart();
+            }
+            Err(e) => message.set(Some((false, e.to_string()))),
+        }
+    };
+    let (zone, browser) = match &*current.read() {
+        None => {
+            return rsx! { section { class: "card", h2 { "Time zone" } p { class: "loading", "Loading…" } } };
+        }
+        Some(Err(error)) => return rsx! { Failure { error: error.clone() } },
+        Some(Ok(pair)) => pair.clone(),
+    };
+    rsx! {
+        section { class: "card",
+            h2 { "Time zone" }
+            p { "Devices use " strong { "{zone}" } " for night mode and the start of the day, whatever their own settings say." }
+            if !browser.is_empty() && browser != zone {
+                button {
+                    onclick: move |_| save(browser.clone()),
+                    "Use this browser's: {browser}"
+                }
+            }
+            form {
+                onsubmit: move |event: FormEvent| async move {
+                    event.prevent_default();
+                    save(typed().trim().to_owned()).await;
+                },
+                label { "Another zone, such as Europe/Paris"
+                    input { value: "{typed}", oninput: move |e| typed.set(e.value()) }
+                }
+                button { r#type: "submit", disabled: typed().trim().is_empty(), "Change" }
             }
             if let Some((ok, text)) = message() {
                 p { class: if ok { "success" } else { "error" }, "{text}" }

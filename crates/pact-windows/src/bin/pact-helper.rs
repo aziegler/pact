@@ -74,7 +74,15 @@ mod imp {
                     .map(|a| a.delays(config.limits.day_starts))
                     .unwrap_or_default();
                 let night = config.night.for_device(device).delayed(delays);
-                let now = chrono::Local::now().naive_local();
+                // The service's time, which changing the PC's clock doesn't
+                // move; the PC's clock only if the service hasn't saved yet.
+                let unix = agent
+                    .as_ref()
+                    .and_then(pact_agent::State::now)
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp());
+                // In the household's time zone, not the PC's.
+                let now =
+                    pact_agent::clock::local(unix, agent.as_ref().and_then(|a| a.zone.as_ref()));
                 if night.is_night(now) {
                     let every = Duration::from_secs(u64::from(night.relock_seconds.max(1)));
                     if last_lock.is_none_or(|at| at.elapsed() >= every) {

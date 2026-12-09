@@ -32,6 +32,8 @@ impl Server {
         let public = key.verifying_key();
         let state = AppState::new(db::open_in_memory().unwrap(), key).unwrap();
         db::add_user(&state.db(), "parent", PASSWORD, Role::Approver).unwrap();
+        // Devices follow the server's time zone: UTC, as the tests reckon.
+        pact_server::zone::set(&state.db(), "UTC").unwrap();
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
@@ -416,7 +418,7 @@ fn a_revoked_device_keeps_its_events_for_later() {
 fn budgets_are_shared_and_night_windows_can_be_per_device() {
     let server = Server::start();
     // Night for the laptop only, from a minute ago for an hour.
-    let now = chrono::Local::now();
+    let now = chrono::Utc::now();
     let start = (now - chrono::TimeDelta::minutes(1))
         .format("%H:%M")
         .to_string();
@@ -454,7 +456,7 @@ fn budgets_are_shared_and_night_windows_can_be_per_device() {
 
     // Someone played 110 of the 120 seconds on a phone.
     let phone = server.call("POST", "/api/devices", Some(json!({"name": "Phone"})));
-    let day = pact_core::Limits::default().day_of(now.naive_local());
+    let day = pact_core::Limits::default().day_of(now.naive_utc());
     let mut response = server
         .http
         .post(format!("{}/api/device/report", server.base))
@@ -503,4 +505,55 @@ fn budgets_are_shared_and_night_windows_can_be_per_device() {
         "the laptop is in its night window"
     );
     assert_eq!(laptop.state().ledger.own("Games"), 0, "nights don't count");
+}
+
+#[test]
+fn coming_back_to_a_day_already_reported_carries_on_from_its_count() {
+    let server = Server::start();
+    server.call("PUT", "/api/config", Some(rules(60)));
+    let device = server.call("POST", "/api/devices", Some(json!({"name": "PC"})));
+    let token = device["token"].as_str().unwrap().to_owned();
+    // This PC already reported 40 minutes today, then lost count, as after
+    // its clock was set to another day and back.
+    let day = pact_core::Limits::default().day_of(chrono::Utc::now().naive_utc());
+    let response = server
+        .http
+        .post(format!("{}/api/device/report", server.base))
+        .header("authorization", format!("Bearer {token}"))
+        .send_json(json!({
+            "device_time": chrono::Utc::now().timestamp(),
+            "usage": [{"day": day, "seconds": {"Games": 2400}, "apps": {"game": 2400}}]
+        }))
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let paths = Paths::new(temp_dir("comeback"));
+    fs::write(
+        paths.settings(),
+        json!({"server": server.base, "token": token}).to_string(),
+    )
+    .unwrap();
+    let options = Options {
+        sync_every: Duration::from_millis(200),
+        ..Options::default()
+    };
+    let mut agent = Agent::start(Fake::default(), paths, server.public, options);
+    until(&mut agent, "the server's count", |a| {
+        a.state().ledger.seconds.get("Games").copied().unwrap_or(0) >= 2400
+    });
+    assert!(agent.state().ledger.apps["game"] >= 2400);
+    // Not counted twice: the next reports keep the server at 40 minutes.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(50));
+        agent.tick();
+    }
+    let usage = server.call("GET", &format!("/api/usage?from={day}&to={day}"), None);
+    let games: u64 = usage
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["group"] == "Games")
+        .map(|row| row["seconds"].as_u64().unwrap())
+        .sum();
+    assert!((2400..2460).contains(&games), "{games}");
 }

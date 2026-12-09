@@ -38,7 +38,15 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
     }
     if let Some(config) = &config {
         let night = config.night.for_device(device.as_deref());
-        let now = Local::now().naive_local();
+        // The agent's time and zone, as it decides night mode.
+        let now = match &state {
+            Some(state) => state.local(
+                state
+                    .now()
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            ),
+            None => Local::now().naive_local(),
+        };
         if night.is_night(now) {
             line("night: now".into());
         } else if let Some(start) = night.next_start(now) {

@@ -5,14 +5,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Offset, Utc};
 use pact_core::signed_key::VerifyingKey;
 use pact_core::{Counting, EventKind, Limits, NIGHT_DELAY, Notice, OTHERS_GROUP};
 
+/// How far the device's clock can be from the server's without a word.
+const CLOCK_NOTICED: i64 = 120;
 /// A night moved this many minutes later is skipped: the most "more time"
 /// one grant can give.
 const NIGHT_SKIPPED: u32 = 12 * 60;
 
+use crate::clock::Clock;
 use crate::files::{Paths, log_to};
 use crate::night::{Night, NightStep};
 use crate::platform::{Link, Platform, Process};
@@ -85,6 +88,14 @@ pub struct Agent<P: Platform> {
     updater: Option<Updater>,
     /// Downloaded and checked, for the platform to install.
     update: Option<Update>,
+    /// The time, from the server once it answers: changing the device's
+    /// clock doesn't move it.
+    clock: Clock,
+    /// The device's own clock at the last tick, reported so the server can
+    /// tell when it's wrong.
+    device_clock: Option<i64>,
+    /// The time zone's offset from UTC at the last tick, in seconds.
+    utc_offset: Option<i32>,
 }
 
 impl<P: Platform> Agent<P> {
@@ -95,6 +106,9 @@ impl<P: Platform> Agent<P> {
         let limits = store.config().map(|c| c.limits.clone()).unwrap_or_default();
         let today = limits.day_of(now.naive_local());
         let (state, unreadable) = State::load(&paths.state(), today);
+        let clock = Clock::start(state.alive_at);
+        let now = state.local(clock.now());
+        let today = limits.day_of(now);
         let updater = Updater::new(
             options.release_key,
             &options.update_files,
@@ -104,6 +118,9 @@ impl<P: Platform> Agent<P> {
         let mut agent = Agent {
             updater,
             update: None,
+            clock,
+            device_clock: None,
+            utc_offset: None,
             platform,
             paths,
             options,
@@ -122,7 +139,7 @@ impl<P: Platform> Agent<P> {
             last_save: Instant::now(),
             close_notices: HashMap::new(),
         };
-        let unix = now.timestamp();
+        let unix = agent.clock.now();
         agent.log(&loaded);
         if let Some(problem) = unreadable {
             agent.problem(unix, &problem);
@@ -132,8 +149,8 @@ impl<P: Platform> Agent<P> {
         {
             let message = format!(
                 "Pact wasn't running from {} to {}",
-                local_text(alive),
-                local_text(unix)
+                local_text(agent.state.local(alive)),
+                local_text(agent.state.local(unix))
             );
             // After a normal stop the gap is the computer being off. Without
             // one, Pact was killed, or the power went.
@@ -178,7 +195,7 @@ impl<P: Platform> Agent<P> {
             Some(text) => match serde_json::from_str::<Settings>(text) {
                 Ok(settings) => settings,
                 Err(error) => {
-                    let unix = Utc::now().timestamp();
+                    let unix = self.clock.now();
                     self.problem(unix, &format!("server settings unreadable: {error}"));
                     return;
                 }
@@ -194,7 +211,7 @@ impl<P: Platform> Agent<P> {
                     && self.store.config().is_some()
                 {
                     self.store.take_any_version_once();
-                    let unix = Utc::now().timestamp();
+                    let unix = self.clock.now();
                     self.event(
                         unix,
                         &format!(
@@ -207,7 +224,7 @@ impl<P: Platform> Agent<P> {
                 self.server = Some(server);
             }
             Err(error) => {
-                let unix = Utc::now().timestamp();
+                let unix = self.clock.now();
                 self.problem(unix, &format!("server settings refused: {error}"));
             }
         }
@@ -229,8 +246,27 @@ impl<P: Platform> Agent<P> {
     pub fn tick(&mut self) {
         let elapsed = self.last_tick.elapsed();
         self.last_tick = Instant::now();
-        let now = Local::now();
-        self.step(now.naive_local(), now.timestamp(), elapsed, Instant::now());
+        let unix = self.clock.now();
+        self.device_clock = Some(Utc::now().timestamp());
+        // Until the server names the household's zone, the device's is
+        // used, and changing it is worth seeing on the dashboard.
+        let offset = DateTime::from_timestamp(unix, 0)
+            .map(|t| t.with_timezone(&Local).offset().fix().local_minus_utc());
+        if self.state.zone.is_none()
+            && let (Some(before), Some(after)) = (self.utc_offset, offset)
+            && before != after
+        {
+            self.event(
+                unix,
+                &format!(
+                    "time zone changed from {} to {}",
+                    utc_text(before),
+                    utc_text(after)
+                ),
+            );
+        }
+        self.utc_offset = offset;
+        self.step(self.state.local(unix), unix, elapsed, Instant::now());
     }
 
     /// Starts again with the server settings if `agent.json` changed, such as
@@ -343,7 +379,7 @@ impl<P: Platform> Agent<P> {
 
     /// Reports a failed install; the check runs again in a minute.
     pub fn update_failed(&mut self, error: &str) {
-        let unix = Utc::now().timestamp();
+        let unix = self.clock.now();
         self.problem(unix, &format!("couldn't install the update: {error}"));
         if let Some(updater) = &mut self.updater {
             updater.retry_soon(Instant::now());
@@ -354,7 +390,7 @@ impl<P: Platform> Agent<P> {
     /// Stops for `reason`, sending a last report. `expected` is for a normal
     /// shutdown or logout; anything else is worth a look.
     pub fn stop(&mut self, reason: &str, expected: bool) {
-        let unix = Utc::now().timestamp();
+        let unix = self.clock.now();
         let message = format!("Pact stopped: {reason}");
         if expected {
             self.event(unix, &message);
@@ -381,7 +417,7 @@ impl<P: Platform> Agent<P> {
     /// Records something worth a look that the platform noticed, such as
     /// Pact being taken out of startup. It's reported with the next sync.
     pub fn report_problem(&mut self, message: &str) {
-        self.problem(Utc::now().timestamp(), message);
+        self.problem(self.clock.now(), message);
     }
 
     /// Offers a signed config directly, as `apply` does.
@@ -589,7 +625,7 @@ impl<P: Platform> Agent<P> {
                 self.store.version()
             },
             report: Report {
-                device_time: unix,
+                device_time: self.device_clock.unwrap_or(unix),
                 usage,
                 events,
             },
@@ -627,6 +663,14 @@ impl<P: Platform> Agent<P> {
         }
         match done.report {
             Ok(answer) => {
+                if let Some(server) = answer.server_time {
+                    self.take_server_time(server, done.answered_at, unix);
+                }
+                if let Some(zone) = &answer.time_zone
+                    && self.state.zone.as_ref().map(|z| &z.name) != Some(&zone.name)
+                {
+                    self.log(&format!("using the time zone {}", zone.name));
+                }
                 self.state
                     .confirmed(&done.days, done.last_event, done.dropped);
                 self.state.synced_at = Some(unix);
@@ -644,9 +688,33 @@ impl<P: Platform> Agent<P> {
         }
     }
 
+    /// Keeps time from the server from now on. The first time, says how far
+    /// off the device's clock was, if by more than a couple of minutes.
+    fn take_server_time(&mut self, server: i64, at: Option<Duration>, unix: i64) {
+        let first = !self.clock.from_server();
+        let moved = self.clock.set_from_server(server, at);
+        if first && moved.abs() > CLOCK_NOTICED {
+            let minutes = moved.abs() / 60;
+            let direction = if moved < 0 { "ahead" } else { "behind" };
+            self.event(
+                unix,
+                &format!(
+                    "the device's clock was {minutes} minutes {direction}: using the server's time"
+                ),
+            );
+        } else if moved.abs() > CLOCK_NOTICED {
+            self.log(&format!(
+                "clock corrected by {moved} seconds from the server"
+            ));
+        }
+    }
+
     fn take_answer(&mut self, answer: sync::Answer) {
         if answer.updates.is_some() {
             self.state.updates = answer.updates;
+        }
+        if answer.time_zone.is_some() {
+            self.state.zone = answer.time_zone;
         }
         if answer.more_time.is_some() {
             self.state.more_time = answer.more_time;
@@ -659,6 +727,30 @@ impl<P: Platform> Agent<P> {
         {
             self.log(&format!("this device is {name:?} on the server"));
             self.state.device_name = Some(name);
+        }
+        // A day this device already reported, such as after its clock was
+        // set to another date and back, carries on from what was reported,
+        // never from less.
+        if let Some(own) = answer.own
+            && own.day == self.state.ledger.day
+        {
+            let mut raised = false;
+            for (group, &seconds) in &own.seconds {
+                let counted = self.state.ledger.seconds.get(group).copied().unwrap_or(0);
+                if seconds > counted {
+                    self.state.ledger.add(group, seconds - counted);
+                    raised = true;
+                }
+            }
+            for (app, &seconds) in &own.apps {
+                let counted = self.state.ledger.apps.get(app).copied().unwrap_or(0);
+                if seconds > counted {
+                    self.state.ledger.add_app(app, seconds - counted);
+                }
+            }
+            if raised {
+                self.log("today's count raised to what the server already had");
+            }
         }
         // Only for the day being counted: an answer about yesterday arriving
         // just after the day changed mustn't count against today.
@@ -686,7 +778,7 @@ impl<P: Platform> Agent<P> {
                         format!("Night mode starts {} minutes later tonight.", minutes - had)
                     };
                     self.platform.notify(&text);
-                    self.event(Utc::now().timestamp(), &text);
+                    self.event(self.clock.now(), &text);
                 }
             }
             // Only this night and the one before matter.
@@ -720,6 +812,8 @@ impl<P: Platform> Agent<P> {
 
     fn save(&mut self, unix: i64) {
         self.state.alive_at = Some(unix);
+        self.state.alive_boot_ms =
+            crate::clock::since_boot().and_then(|boot| u64::try_from(boot.as_millis()).ok());
         if let Err(error) = self.state.save(&self.paths.state()) {
             self.log(&format!("could not save usage: {error}"));
         }
@@ -811,14 +905,15 @@ fn notice_text(notice: &Notice) -> String {
     }
 }
 
-fn local_text(unix: i64) -> String {
-    DateTime::from_timestamp(unix, 0)
-        .map(|t| {
-            t.with_timezone(&Local)
-                .format("%a %-d %b %H:%M")
-                .to_string()
-        })
-        .unwrap_or_else(|| unix.to_string())
+/// Such as "UTC+01:00".
+fn utc_text(seconds: i32) -> String {
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let minutes = seconds.unsigned_abs() / 60;
+    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn local_text(local: NaiveDateTime) -> String {
+    local.format("%a %-d %b %H:%M").to_string()
 }
 
 /// Encodes text for a URL's query string.

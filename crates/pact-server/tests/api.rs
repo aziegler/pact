@@ -1577,3 +1577,49 @@ async fn removing_a_group_is_logged() {
     );
     assert!(events[0]["device"].is_null());
 }
+
+#[tokio::test]
+async fn devices_get_the_household_time_zone_that_approvers_choose() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let pc = enrol(&t, &parent).await;
+    let report = async || {
+        let body = json!({"device_time": chrono::Utc::now().timestamp()});
+        t.call("POST", "/api/device/report", Some(&pc), Some(body))
+            .await
+            .1
+    };
+
+    let answer = report().await;
+    assert_eq!(answer["time_zone"]["name"], "Europe/Paris");
+    let offset = answer["time_zone"]["offset"].as_i64().unwrap();
+    assert!(offset == 3600 || offset == 7200, "{offset}");
+    assert!(answer["time_zone"]["next"]["at"].is_i64());
+
+    let change = |who: String, name: &str| {
+        let t = &t;
+        let body = json!({ "name": name });
+        async move {
+            t.call("PUT", "/api/time-zone", Some(&who), Some(body))
+                .await
+                .0
+        }
+    };
+    assert_eq!(change(him.clone(), "UTC").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        change(parent.clone(), "Paris").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        change(parent.clone(), "America/New_York").await,
+        StatusCode::OK
+    );
+
+    let answer = report().await;
+    assert_eq!(answer["time_zone"]["name"], "America/New_York");
+    let offset = answer["time_zone"]["offset"].as_i64().unwrap();
+    assert!(offset == -5 * 3600 || offset == -4 * 3600, "{offset}");
+    let (_, zone, _) = t.call("GET", "/api/time-zone", Some(&him), None).await;
+    assert_eq!(zone["name"], "America/New_York");
+}

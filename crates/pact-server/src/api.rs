@@ -36,6 +36,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/me/password", post(change_password))
+        .route("/api/time-zone", get(get_time_zone).put(put_time_zone))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/configs", get(list_configs))
@@ -184,6 +185,42 @@ async fn me(user: User) -> Json<User> {
 struct PasswordChange {
     current: String,
     new: String,
+}
+
+async fn get_time_zone(State(state): State<Shared>, _: User) -> Json<Value> {
+    Json(json!({ "name": crate::zone::get(&state.db()).name() }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeZoneChange {
+    name: String,
+}
+
+/// Approvers only: it moves night mode and the day's limits on every device.
+async fn put_time_zone(
+    State(state): State<Shared>,
+    approver: Approver,
+    Json(body): Json<TimeZoneChange>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let before = crate::zone::get(&db);
+    let zone = crate::zone::set(&db, body.name.trim()).map_err(ApiError::BadRequest)?;
+    if zone != before {
+        db::add_event(
+            &db,
+            None,
+            now(),
+            EventKind::Info,
+            &format!(
+                "{} set the time zone to {} (was {})",
+                approver.0.name,
+                zone.name(),
+                before.name()
+            ),
+        )?;
+    }
+    Ok(Json(json!({ "name": zone.name() })))
 }
 
 async fn change_password(
@@ -866,7 +903,7 @@ async fn get_usage(
     _: User,
     Query(range): Query<Range>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::zone::today(crate::zone::get(&state.db()));
     let to = range.to.unwrap_or(today);
     let from = range
         .from
@@ -908,7 +945,7 @@ async fn get_apps(
     _: User,
     Query(range): Query<Range>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::zone::today(crate::zone::get(&state.db()));
     let to = range.to.unwrap_or(today);
     let from = range
         .from
@@ -1200,6 +1237,28 @@ async fn device_report(
         None => Value::Null,
     };
 
+    // What the server holds for this device on that day: a device that
+    // comes back to a day it already reported, as after its clock was set
+    // to another date and back, carries on from there rather than zero.
+    let own = match report.usage.iter().map(|u| u.day).max() {
+        Some(day) => {
+            let groups = transaction
+                .prepare("SELECT grp, seconds FROM usage WHERE device_id = ?1 AND day = ?2")?
+                .query_map(params![device.id, day.to_string()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            let apps = transaction
+                .prepare("SELECT app, seconds FROM app_usage WHERE device_id = ?1 AND day = ?2")?
+                .query_map(params![device.id, day.to_string()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            json!({ "day": day, "seconds": groups, "apps": apps })
+        }
+        None => Value::Null,
+    };
+
     let (extra, less) = match report.usage.iter().map(|u| u.day).max() {
         Some(day) => {
             let mut statement = transaction.prepare(
@@ -1235,7 +1294,7 @@ async fn device_report(
         .iter()
         .map(|u| u.day)
         .max()
-        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+        .unwrap_or_else(|| crate::zone::today(crate::zone::get(&transaction)));
     let more_time = can_take_time(&transaction, device.owner, day)?;
     let updates: bool = transaction.query_row(
         "SELECT auto_update FROM devices WHERE id = ?1",
@@ -1250,9 +1309,11 @@ async fn device_report(
     }
     Ok(Json(json!({
         "server_time": server_time,
+        "time_zone": crate::zone::for_device(crate::zone::get(&db), server_time),
         "device": device.name,
         "owner": device.owner,
         "others": others,
+        "own": own,
         "extra": extra,
         "less": less,
         "more_time": more_time,
@@ -1327,8 +1388,11 @@ async fn get_allowance(
     Query(query): Query<AllowanceQuery>,
 ) -> ApiResult<Json<Value>> {
     let who = query.user.unwrap_or(user.id);
-    let day = query.day.unwrap_or_else(|| chrono::Utc::now().date_naive());
-    let (daily, used) = allowance(&state.db(), who, day)?;
+    let db = state.db();
+    let day = query
+        .day
+        .unwrap_or_else(|| crate::zone::today(crate::zone::get(&db)));
+    let (daily, used) = allowance(&db, who, day)?;
     Ok(Json(json!({
         "daily_minutes": daily,
         "used_minutes": used,
@@ -1402,7 +1466,7 @@ async fn add_extension(
             return Err(ApiError::Forbidden);
         }
         // Today as the devices count it is within a day of the server's.
-        let today = chrono::Utc::now().date_naive();
+        let today = crate::zone::today(crate::zone::get(&db));
         if (body.day - today).num_days().abs() > 1 {
             return Err(ApiError::BadRequest("more time is for today only".into()));
         }
@@ -1491,7 +1555,7 @@ async fn list_extensions(
     _: User,
     Query(range): Query<Range>,
 ) -> ApiResult<Json<Vec<Value>>> {
-    let today = chrono::Utc::now().date_naive();
+    let today = crate::zone::today(crate::zone::get(&state.db()));
     let to = range.to.unwrap_or(today + chrono::Duration::days(1));
     let from = range
         .from

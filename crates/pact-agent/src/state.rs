@@ -40,6 +40,14 @@ pub struct State {
     /// Unix seconds, saved regularly, to notice when the agent wasn't running.
     #[serde(default)]
     pub alive_at: Option<i64>,
+    /// `alive_at` with the counter since the device started, in
+    /// milliseconds, at that moment: lets other programs, such as Windows'
+    /// helpers, tell the time without trusting the device's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alive_boot_ms: Option<u64>,
+    /// The household's time zone, once the server has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<crate::clock::Zone>,
     /// Unix seconds of the last report the server accepted.
     #[serde(default)]
     pub synced_at: Option<i64>,
@@ -85,6 +93,8 @@ impl State {
             unsent_days: Vec::new(),
             events: Vec::new(),
             alive_at: None,
+            alive_boot_ms: None,
+            zone: None,
             synced_at: None,
             dropped: 0,
             next_seq: 0,
@@ -139,6 +149,21 @@ impl State {
         }
     }
 
+    /// Now, in Unix seconds, from the agent's last save rather than the
+    /// device's clock, if this device has a counter since it started and
+    /// hasn't restarted since that save.
+    pub fn now(&self) -> Option<i64> {
+        let (alive, saved) = (self.alive_at?, self.alive_boot_ms?);
+        let boot = u64::try_from(crate::clock::since_boot()?.as_millis()).ok()?;
+        let since = boot.checked_sub(saved)?;
+        Some(alive + i64::try_from(since / 1000).ok()?)
+    }
+
+    /// Local time, in the household's zone once known.
+    pub fn local(&self, unix: i64) -> chrono::NaiveDateTime {
+        crate::clock::local(unix, self.zone.as_ref())
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(path, &text).map_err(|e| e.to_string())
@@ -171,6 +196,28 @@ impl State {
     /// Moves to `today`, queueing the finished day for the server. Returns
     /// whether the day changed.
     pub fn roll_to(&mut self, today: NaiveDate) -> bool {
+        if today < self.ledger.day {
+            // The clock went back, as when the server corrects a clock that
+            // was ahead. That day's count carries on where it was, and the
+            // time counted since really belongs to it: a day already
+            // counted never starts again from zero.
+            let restored = self
+                .unsent_days
+                .iter()
+                .position(|l| l.day == today)
+                .map(|i| self.unsent_days.remove(i));
+            let ahead = std::mem::replace(
+                &mut self.ledger,
+                restored.unwrap_or_else(|| pact_core::Ledger::new(today)),
+            );
+            for (group, &seconds) in &ahead.seconds {
+                self.ledger.add(group, seconds);
+            }
+            for (app, &seconds) in &ahead.apps {
+                self.ledger.add_app(app, seconds);
+            }
+            return true;
+        }
         let Some(finished) = self.ledger.roll_to(today) else {
             return false;
         };
@@ -190,6 +237,25 @@ mod tests {
 
     fn day(d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    #[test]
+    fn a_clock_set_back_a_day_carries_on_counting_that_day() {
+        let mut state = State::new(day(1));
+        state.ledger.add("Games", 3600);
+        // Ahead to the 2nd: the 1st is finished, and a fresh day starts.
+        assert!(state.roll_to(day(2)));
+        state.ledger.add("Games", 600);
+        // Back to the 1st: its hour is back, with the 10 minutes since.
+        assert!(state.roll_to(day(1)));
+        assert_eq!(state.ledger.day, day(1));
+        assert_eq!(state.ledger.seconds["Games"], 4200);
+        assert!(state.unsent_days.is_empty());
+        // And forward again: the 1st is finished once, not twice.
+        assert!(state.roll_to(day(2)));
+        assert_eq!(state.unsent_days.len(), 1);
+        assert_eq!(state.unsent_days[0].seconds["Games"], 4200);
+        assert!(state.ledger.seconds.is_empty());
     }
 
     #[test]

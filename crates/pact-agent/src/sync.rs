@@ -74,6 +74,23 @@ pub struct Answer {
     /// Whether this device may update itself; it may unless told otherwise.
     #[serde(default)]
     pub updates: Option<bool>,
+    /// The server's clock when it answered, in Unix seconds.
+    #[serde(default)]
+    pub server_time: Option<i64>,
+    /// The household's time zone, used instead of the device's.
+    #[serde(default)]
+    pub time_zone: Option<crate::clock::Zone>,
+    /// What the server holds for this device on its latest day.
+    #[serde(default)]
+    pub own: Option<Own>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Own {
+    pub day: NaiveDate,
+    pub seconds: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub apps: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,6 +117,8 @@ pub struct Done {
     pub days: Vec<NaiveDate>,
     pub last_event: Option<u64>,
     pub dropped: usize,
+    /// The counter since the device started, when the answer came.
+    pub answered_at: Option<std::time::Duration>,
 }
 
 #[derive(Clone)]
@@ -239,9 +258,12 @@ impl Server {
     }
 
     pub fn run(&self, job: Job) -> Done {
+        let config = self.fetch_config(job.have);
+        let report = self.report(&job.report);
         Done {
-            config: self.fetch_config(job.have),
-            report: self.report(&job.report),
+            config,
+            report,
+            answered_at: crate::clock::since_boot(),
             days: job.days,
             last_event: job.last_event,
             dropped: job.dropped,

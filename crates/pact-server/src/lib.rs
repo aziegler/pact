@@ -8,6 +8,7 @@ pub mod error;
 pub mod push;
 pub mod throttle;
 pub mod web;
+pub mod zone;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
