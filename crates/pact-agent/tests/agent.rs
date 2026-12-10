@@ -193,6 +193,19 @@ fn programs_playing_sound_count_behind_other_windows_and_when_idle() {
     run.fake().idle_seconds = 0;
     run.minutes(2);
     assert_eq!(run.used("Games"), 120);
+
+    // One game in front and another playing: the group counts once, and so
+    // do its programs, which the day is recounted from when rules change.
+    run.fake().showing("game");
+    run.fake().playing = vec!["game.exe".into(), "game".into()];
+    run.minutes(2);
+    assert_eq!(run.used("Games"), 240);
+    let apps = run.agent.state().ledger.apps.clone();
+    let games: u64 = ["game", "game.exe"]
+        .iter()
+        .filter_map(|name| apps.get(*name))
+        .sum();
+    assert_eq!(games, 240, "{apps:?}");
 }
 
 #[test]

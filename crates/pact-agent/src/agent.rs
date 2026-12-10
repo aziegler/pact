@@ -533,13 +533,25 @@ impl<P: Platform> Agent<P> {
         let mut programs: BTreeSet<&str> = on_screen
             .iter()
             .chain(&pact_on_screen)
-            .chain(
-                playing
-                    .iter()
-                    .filter(|exe| limits.groups.iter().any(|g| g.matches(exe))),
-            )
             .map(String::as_str)
             .collect();
+        // A group's second goes to one program only, so its programs add
+        // up to the group (the day is recounted from them when the rules
+        // change): the one on screen, or else one playing sound.
+        for group in limits
+            .groups
+            .iter()
+            .filter(|g| g.counting == Counting::Foreground)
+        {
+            if on_screen.iter().any(|exe| group.matches(exe)) {
+                continue;
+            }
+            if let Some(exe) = playing.iter().find(|exe| {
+                group.matches(exe) && limits.group_of(exe).map(|g| &g.name) == Some(&group.name)
+            }) {
+                programs.insert(exe);
+            }
+        }
         for group in limits
             .groups
             .iter()
