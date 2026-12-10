@@ -154,7 +154,22 @@ class MainActivity : Activity() {
             )
         }
 
-        heading("5. Updates")
+        heading("5. Videos in the background")
+        if (Media.allowed(this)) {
+            text("On: videos and sound playing in the background or in a small window count too.")
+        } else {
+            text(
+                "So that a video playing in the background or in a small window counts, Pact needs notification " +
+                    "access. It doesn't read notifications: Android only shows which apps are playing to apps " +
+                    "with that access. Turn on Pact in the list.",
+            )
+            button("Open notification access") {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+            text("If it's greyed out (\"Restricted setting\"), allow restricted settings in App info first, as for step 3.")
+        }
+
+        heading("6. Updates")
         val apk = Updates.pending(this)
         when {
             !Updates.allowed(this) -> {

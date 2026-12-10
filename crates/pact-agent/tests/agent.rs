@@ -173,6 +173,29 @@ fn idle_time_and_other_apps_dont_count() {
 }
 
 #[test]
+fn programs_playing_sound_count_behind_other_windows_and_when_idle() {
+    let key = generate_key().unwrap();
+    let mut run = Run::new(
+        "playing",
+        &key,
+        Some(signed(&key, rules(games(60, 0)), 1)),
+        at(5, 14, 0),
+    );
+    // The game plays behind the editor, with nobody touching anything.
+    run.fake().showing("editor");
+    run.fake().playing = vec!["game".into()];
+    run.fake().idle_seconds = 10 * 60;
+    run.minutes(2);
+    assert_eq!(run.used("Games"), 120);
+
+    // Sound from a program in no group doesn't count anywhere.
+    run.fake().playing = vec!["music-player".into()];
+    run.fake().idle_seconds = 0;
+    run.minutes(2);
+    assert_eq!(run.used("Games"), 120);
+}
+
+#[test]
 fn night_locks_repeatedly_warns_before_and_pauses_counting() {
     let key = generate_key().unwrap();
     let mut night = games(60, 0);

@@ -35,6 +35,9 @@ impl From<String> for PactError {
 pub struct Screen {
     pub app: String,
     pub idle_seconds: u64,
+    /// Apps playing outside the front: in picture-in-picture, or sound in
+    /// the background. A site for a browser whose site is known.
+    pub playing: Vec<String>,
 }
 
 /// What Kotlin does for the agent.
@@ -45,6 +48,8 @@ pub trait Phone: Send + Sync {
     /// in a browser, opens `page` in that browser instead, when given. Says
     /// whether it could.
     fn send_home(&self, app: String, page: Option<String>) -> bool;
+    /// Pauses what `app` plays when it isn't in front. Says whether it could.
+    fn stop_playing(&self, app: String) -> bool;
     /// A message, with a button opening `url` when there is one.
     fn notify(&self, text: String, label: Option<String>, url: Option<String>);
     fn lock(&self);
@@ -58,27 +63,41 @@ impl Platform for Bridge {
         vec![Sample {
             foreground_exe: screen.app,
             idle_seconds: screen.idle_seconds,
+            playing: screen.playing,
         }]
     }
 
-    /// Android doesn't show other apps' processes: the one in front is
-    /// what runs, as far as Pact can tell.
+    /// Android doesn't show other apps' processes: the one in front, and
+    /// those playing, are what runs as far as Pact can tell. The one in
+    /// front gets pid 0, the others 1.
     fn processes(&mut self) -> Vec<Process> {
-        let app = self.0.screen().app;
-        if app.is_empty() {
-            Vec::new()
-        } else {
-            vec![Process { pid: 0, exe: app }]
+        let screen = self.0.screen();
+        let mut list = Vec::new();
+        if !screen.app.is_empty() {
+            list.push(Process {
+                pid: 0,
+                exe: screen.app.clone(),
+            });
         }
+        for app in screen.playing {
+            if app != screen.app {
+                list.push(Process { pid: 1, exe: app });
+            }
+        }
+        list
     }
 
     fn terminate(&mut self, process: &Process) -> bool {
-        self.0.send_home(process.exe.clone(), None)
+        self.close(process, None)
     }
 
     fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
-        self.0
-            .send_home(process.exe.clone(), page.map(str::to_owned))
+        if process.pid == 0 {
+            self.0
+                .send_home(process.exe.clone(), page.map(str::to_owned))
+        } else {
+            self.0.stop_playing(process.exe.clone())
+        }
     }
 
     fn notify(&mut self, text: &str) {

@@ -30,7 +30,12 @@ pub struct Linux {
     locker: Option<Child>,
     asked_to_close: HashMap<u32, Instant>,
     uid: u32,
+    /// Programs playing sound, and when that was asked.
+    playing: Option<(Instant, Vec<String>)>,
 }
+
+/// How often to ask the sound server which programs play sound.
+const PLAYING_EVERY: Duration = Duration::from_secs(5);
 
 impl Linux {
     pub fn new(lock_command: Option<Vec<String>>) -> Self {
@@ -43,7 +48,29 @@ impl Linux {
             asked_to_close: HashMap::new(),
             // SAFETY: getuid has no preconditions and can't fail.
             uid: unsafe { libc::getuid() },
+            playing: None,
         }
+    }
+
+    /// Programs playing sound, from PulseAudio or PipeWire, at most every
+    /// few seconds.
+    fn playing(&mut self) -> Vec<String> {
+        if let Some((at, names)) = &self.playing
+            && at.elapsed() < PLAYING_EVERY
+        {
+            return names.clone();
+        }
+        let names = Command::new("pactl")
+            .args(["list", "sink-inputs"])
+            .env("LC_ALL", "C")
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| playing_from(&String::from_utf8_lossy(&out.stdout)))
+            .unwrap_or_default();
+        self.playing = Some((Instant::now(), names.clone()));
+        names
     }
 
     fn x(&mut self) -> Option<&X> {
@@ -80,7 +107,10 @@ impl Platform for Linux {
             return Vec::new();
         };
         match x.sample() {
-            Ok(sample) => vec![sample],
+            Ok(mut sample) => {
+                sample.playing = self.playing();
+                vec![sample]
+            }
             Err(error) => {
                 self.x = None;
                 self.problem(error);
@@ -218,6 +248,36 @@ fn graphical_session() -> Option<String> {
 
 /// The program's file name. Windows games under Wine are named after their
 /// `.exe`, so groups can list the same name on Windows and Linux.
+/// The programs of the streams that aren't paused ("corked"), from
+/// `pactl list sink-inputs`.
+fn playing_from(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut corked = true;
+    let mut pid: Option<u32> = None;
+    let finish = |corked: bool, pid: Option<u32>, names: &mut Vec<String>| {
+        if !corked
+            && let Some(name) = pid.and_then(exe_name)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    };
+    for line in listing.lines() {
+        let line = line.trim();
+        if line.starts_with("Sink Input #") {
+            finish(corked, pid, &mut names);
+            corked = true;
+            pid = None;
+        } else if let Some(value) = line.strip_prefix("Corked:") {
+            corked = value.trim() != "no";
+        } else if let Some(value) = line.strip_prefix("application.process.id = ") {
+            pid = value.trim_matches('"').parse().ok();
+        }
+    }
+    finish(corked, pid, &mut names);
+    names
+}
+
 pub fn exe_name(pid: u32) -> Option<String> {
     let proc = Path::new("/proc").join(pid.to_string());
     let exe = fs::read_link(proc.join("exe"))
@@ -319,6 +379,7 @@ impl X {
         Ok(Sample {
             foreground_exe: exe,
             idle_seconds: u64::from(idle) / 1000,
+            playing: Vec::new(),
         })
     }
 
@@ -340,4 +401,16 @@ impl X {
         };
         Ok(reply.value32().and_then(|mut values| values.next()))
     }
+}
+
+#[test]
+fn playing_streams_are_the_ones_not_corked() {
+    let me = std::process::id();
+    let listing = format!(
+        "Sink Input #1\n\tCorked: yes\n\tProperties:\n\t\tapplication.process.id = \"{me}\"\n\
+         Sink Input #2\n\tCorked: no\n\tProperties:\n\t\tapplication.process.id = \"{me}\"\n"
+    );
+    assert_eq!(playing_from(&listing), vec![exe_name(me).unwrap()]);
+    let paused = "Sink Input #1\n\tCorked: yes\n\t\tapplication.process.id = \"1\"\n";
+    assert!(playing_from(paused).is_empty());
 }

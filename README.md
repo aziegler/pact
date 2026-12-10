@@ -176,7 +176,7 @@ device token), today's usage and unsent reports (`state.json`), and the log
 | `name` | Shown in messages and totals | required |
 | `apps` | Program file names, as Task Manager's Details tab shows them | required |
 | `daily_minutes` | The allowance; `0` blocks the group | required |
-| `counting` | `foreground`: while on screen and someone is active. `running`: whenever open, for things watched without touching the keyboard | `foreground` |
+| `counting` | `foreground`: while on screen and someone is active, or while playing sound (a video behind another window, on a second screen, or watched without touching anything). `running`: whenever open | `foreground` |
 | `warn_minutes` | Warnings before the allowance runs out | `[15, 5]` |
 | `grace_minutes` | Extra minutes after the limit before closing, such as to finish a match | `0` |
 | `sessions` | Use in sessions with forced breaks instead of `daily_minutes` (see below) | none |
@@ -490,6 +490,9 @@ Android keeps running from boot while it's on. That lets it:
   never the rest of the address. It counts in place of the browser, so a
   group can list sites next to programs. Pact's own site is recorded, to
   show in History, but never counts toward a group and is never closed
+- count apps in picture-in-picture, and, with notification access (it
+  doesn't read notifications), apps playing video or sound in the
+  background; over the limit, their playback is paused
 - go back to the home screen when a group's limit is reached
 - lock the phone at night
 - show warnings as notifications, with "More time…" and "Later tonight…"

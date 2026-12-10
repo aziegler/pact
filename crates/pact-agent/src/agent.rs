@@ -478,9 +478,16 @@ impl<P: Platform> Agent<P> {
         // only recorded, to show in History.
         let own_site = self.own_site();
         let not_pact = |exe: &str| own_site.as_deref() != Some(exe);
-        let (on_screen, pact_on_screen): (Vec<String>, Vec<String>) = self
-            .platform
-            .samples()
+        let samples = self.platform.samples();
+        // Playing sound counts even without input: a video watched without
+        // touching anything, behind another window, or on another screen.
+        let playing: BTreeSet<String> = samples
+            .iter()
+            .flat_map(|sample| sample.playing.iter())
+            .filter(|exe| !exe.is_empty() && not_pact(exe))
+            .cloned()
+            .collect();
+        let (on_screen, pact_on_screen): (Vec<String>, Vec<String>) = samples
             .into_iter()
             .filter(|sample| sample.idle_seconds < idle_limit)
             .map(|sample| sample.foreground_exe)
@@ -498,7 +505,10 @@ impl<P: Platform> Agent<P> {
             .groups
             .iter()
             .filter(|group| match group.counting {
-                Counting::Foreground => on_screen.iter().any(|exe| group.matches(exe)),
+                Counting::Foreground => on_screen
+                    .iter()
+                    .chain(&playing)
+                    .any(|exe| group.matches(exe)),
                 Counting::Running => processes.iter().any(|p| group.matches(&p.exe)),
             })
             .map(|group| group.name.clone())
@@ -517,11 +527,17 @@ impl<P: Platform> Agent<P> {
         for group in &active {
             self.state.ledger.add(group, whole);
         }
-        // Per program: whatever is in use, and programs of groups counted
-        // whenever open. Nothing else that merely runs in the background.
+        // Per program: whatever is in use, programs of groups playing sound,
+        // and programs of groups counted whenever open. Nothing else that
+        // merely runs in the background.
         let mut programs: BTreeSet<&str> = on_screen
             .iter()
             .chain(&pact_on_screen)
+            .chain(
+                playing
+                    .iter()
+                    .filter(|exe| limits.groups.iter().any(|g| g.matches(exe))),
+            )
             .map(String::as_str)
             .collect();
         for group in limits

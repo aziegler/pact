@@ -20,6 +20,8 @@ pub struct Fake {
     pub locks: u32,
     /// What `close` was given: the program, and the page to show instead.
     pub closed_with: Vec<(String, Option<String>)>,
+    /// Programs playing sound.
+    pub playing: Vec<String>,
 }
 
 impl Fake {
@@ -42,7 +44,15 @@ impl Platform for Fake {
             .map(|exe| Sample {
                 foreground_exe: exe.clone(),
                 idle_seconds: self.idle_seconds,
+                playing: self.playing.clone(),
             })
+            .chain(
+                (self.on_screen.is_none() && !self.playing.is_empty()).then(|| Sample {
+                    foreground_exe: String::new(),
+                    idle_seconds: self.idle_seconds,
+                    playing: self.playing.clone(),
+                }),
+            )
             .collect()
     }
 

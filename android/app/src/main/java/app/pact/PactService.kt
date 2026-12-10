@@ -35,6 +35,7 @@ class PactService : AccessibilityService() {
     private lateinit var apps: SystemApps
     private var notificationsWereOn = true
     private var batteryWasUnrestricted = true
+    private var mediaWasAllowed = true
     private var lastCheck = 0L
 
     private val shutdown = object : BroadcastReceiver() {
@@ -130,6 +131,11 @@ class PactService : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastCheck < CHECK_MS) return
         lastCheck = now
+        val media = Media.allowed(this)
+        if (!media && mediaWasAllowed) {
+            agent.reportProblem("Pact can't see apps playing in the background: notification access is off for it")
+        }
+        mediaWasAllowed = media
         val unrestricted = Battery.unrestricted(this)
         if (!unrestricted && batteryWasUnrestricted) {
             agent.reportProblem("Android may stop Pact to save battery: allow it to run in the background in the Pact app")
@@ -140,6 +146,29 @@ class PactService : AccessibilityService() {
             agent.reportProblem("Pact can't show its warnings: notifications are off for the app")
         }
         notificationsWereOn = on
+    }
+
+    /**
+     * Apps playing outside the front, as Pact counts them: picture-in-picture
+     * windows, and media playing in the background. A browser's stands for
+     * its last site.
+     */
+    private fun playingPrograms(includeWindows: Boolean): List<String> {
+        val found = linkedSetOf<String>()
+        if (includeWindows) {
+            runCatching {
+                for (window in windows) {
+                    if (window.isInPictureInPictureMode) {
+                        window.root?.packageName?.toString()?.let { found += it }
+                    }
+                }
+            }
+        }
+        found += Media.playing(this)
+        return found
+            .filter { apps.counts(it) }
+            .map { pkg -> if (pkg == siteBrowser) site ?: pkg else pkg }
+            .distinct()
     }
 
     private fun frontApp(): String {
@@ -243,10 +272,17 @@ class PactService : AccessibilityService() {
             val keyguard = getSystemService(KeyguardManager::class.java)
             // Screen off or locked: nobody is using it.
             if (!power.isInteractive || keyguard.isKeyguardLocked) {
-                return Screen("", IDLE_WHEN_OFF)
+                return Screen("", IDLE_WHEN_OFF, playingPrograms(includeWindows = false))
             }
             val app = frontApp()
-            return Screen(if (apps.counts(app)) frontProgram() else "", 0uL)
+            return Screen(if (apps.counts(app)) frontProgram() else "", 0uL, playingPrograms(includeWindows = true))
+        }
+
+        override fun stopPlaying(app: String): Boolean {
+            if (apps.neverClosed(app)) return false
+            // A site plays in the browser it was last seen in.
+            val pkg = if (app == site && siteBrowser.isNotEmpty()) siteBrowser else app
+            return Media.pause(this@PactService, pkg)
         }
 
         override fun sendHome(app: String, page: String?): Boolean {

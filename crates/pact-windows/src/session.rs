@@ -23,6 +23,7 @@ pub fn sample() -> Sample {
     Sample {
         foreground_exe: foreground_exe().unwrap_or_default(),
         idle_seconds: idle_seconds(),
+        playing: crate::audio::playing(),
     }
 }
 
@@ -38,9 +39,18 @@ pub fn foreground_exe() -> Option<String> {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(window, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
+        exe_of(pid)
+    }
+}
+
+/// The file name of a process's program.
+pub fn exe_of(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the process handle is checked and closed, and the buffer and
+    // its length match.
+    unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buffer = [0u16; 1024];
         let mut length = buffer.len() as u32;
