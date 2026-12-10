@@ -187,8 +187,11 @@ then at least an hour with its apps closed. A session starts at the first use
 and only ends once its time is used up: stopping early keeps it going, so time
 isn't lost. Warnings come before each session's end. More time given during a
 session lengthens it (as with daily limits, the time to finish counts toward
-it); given during a break, it's for the next one; given after the last
-session, it opens one more of that length after the break. Sessions are shared
+it). Given while the apps are closed, during a break or after the last
+session, it opens an extra session of just that time, straight away and with
+no time to finish, followed by a new break; extra sessions don't count among
+the day's sessions. Given during a break but used only once it's over, it
+makes the next session that much longer. Sessions are shared
 by the person's devices, through the server: a break on the PC holds on the
 phone. Devices from before sessions refuse rules that use them, until they
 update.

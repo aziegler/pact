@@ -106,6 +106,9 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
                     crate::clock::local(ended, state.zone.as_ref()).format("%H:%M"),
                     rule.break_minutes
                 ),
+                None if session.extra_only => {
+                    format!(", an extra session, {} min used", session.used / 60)
+                }
                 None => format!(", {} min used", session.used / 60),
             };
             line(format!(

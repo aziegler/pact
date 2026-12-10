@@ -134,7 +134,7 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
                     limit: limit.map(|l| (l as i32 + extra.get(&name).copied().unwrap_or(0)).max(0) as u32),
                     extra: extra.get(&name).copied().unwrap_or(0),
                 }
-                if let Some(text) = session_text(&limits, &sessions, &name) {
+                if let Some(text) = session_text(&limits, &sessions, &name, extra.get(&name).copied().unwrap_or(0)) {
                     p { class: "muted small session", "{text}" }
                 }
                 if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
@@ -317,22 +317,40 @@ fn totals(rows: &[UsageRow]) -> BTreeMap<String, u64> {
 }
 
 /// For a group used in sessions: which session it's in, or until when it's
-/// on a break. Sessions count every device of the person.
-fn session_text(limits: &Limits, view: &SessionsView, group: &str) -> Option<String> {
+/// on a break. Sessions count every device of the person. `net_extra` is
+/// the day's more time minus less time, in minutes.
+fn session_text(
+    limits: &Limits,
+    view: &SessionsView,
+    group: &str,
+    net_extra: i32,
+) -> Option<String> {
     let rule = limits.groups.iter().find(|g| g.name == group)?.sessions?;
     let session = view.groups.get(group).copied().unwrap_or_default();
     let per_day = rule.per_day;
     let plural = if per_day == 1 { "session" } else { "sessions" };
+    // More time given since the last session ended, to use now.
+    let given = i64::from(net_extra) * 60;
+    let pending = given - i64::try_from(session.extra_base).unwrap_or(0)
+        + i64::try_from(session.less_base).unwrap_or(0);
     Some(match session.ended {
-        _ if session.number == 0 => format!(
+        _ if session.begun() == 0 => format!(
             "{per_day} {plural} of {} min today, with {} min breaks. None started yet.",
             rule.minutes, rule.break_minutes
+        ),
+        None if session.extra_only => format!(
+            "Extra session for more time given: {} min used.",
+            session.used / 60
         ),
         None => format!(
             "Session {} of {per_day}: {} of {} min used.",
             session.number,
             session.used / 60,
             rule.minutes
+        ),
+        Some(_) if pending >= 60 => format!(
+            "{} min of more time to use now, as an extra session.",
+            pending / 60
         ),
         Some(ended) => {
             let until = ended + i64::from(rule.break_minutes) * 60;

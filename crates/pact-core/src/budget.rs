@@ -96,8 +96,16 @@ pub struct Sessions {
 /// Where a group's sessions are today, the same on every device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Session {
-    /// Sessions begun today; this is the latest. 0 before the first.
+    /// Sessions begun today, not counting extra ones; 0 before the first.
     pub number: u32,
+    /// Extra sessions begun today: more time given while the apps were
+    /// closed, to use straight away.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub extras: u32,
+    /// Whether the latest is an extra one: only the time given, with no
+    /// time to finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_only: bool,
     /// Seconds used in it, time to finish included.
     pub used: u64,
     /// When its time ran out and the apps closed (Unix time), starting the
@@ -105,8 +113,8 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<i64>,
     /// The day's more time and less time that went to earlier sessions:
-    /// time given during a session is for that session, and during a break
-    /// for the next one.
+    /// time given during a session is for that session, and while the apps
+    /// are closed for an extra one.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub extra_base: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -117,15 +125,24 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
 impl Session {
+    /// Every session begun today, extra ones included.
+    pub fn begun(&self) -> u32 {
+        self.number + self.extras
+    }
+
     /// Takes in what another device knows: the furthest along wins. Two
     /// devices used at once each count their own time, so the larger counts.
     pub fn merge(&mut self, other: &Session) {
-        if other.number > self.number {
+        if other.begun() > self.begun() {
             *self = *other;
             return;
         }
-        if other.number < self.number {
+        if other.begun() < self.begun() {
             return;
         }
         self.used = self.used.max(other.used);
@@ -630,19 +647,33 @@ impl Ledger {
                 continue;
             }
             let state = self.session(&group.name);
-            if state.number == 0 || state.ended.is_some() {
-                if state.number > 0 && !self.may_start(group, rule, &state, now) {
+            if state.begun() == 0 || state.ended.is_some() {
+                let next = if state.begun() == 0 || self.regular_due(rule, &state, now) {
+                    // A regular session; time given since the last one
+                    // makes it longer.
+                    Session {
+                        number: state.number + 1,
+                        extra_only: false,
+                        ..state
+                    }
+                } else if self.pending(&group.name, &state) > 0 {
+                    // More time while the apps were closed: a session of
+                    // just that, now.
+                    Session {
+                        extras: state.extras + 1,
+                        extra_only: true,
+                        ..state
+                    }
+                } else {
                     // On a break: the apps are being closed.
                     continue;
-                }
+                };
                 self.sessions.insert(
                     group.name.clone(),
                     Session {
-                        number: state.number + 1,
                         used: 0,
                         ended: None,
-                        extra_base: state.extra_base,
-                        less_base: state.less_base,
+                        ..next
                     },
                 );
                 self.warned.remove(&group.name);
@@ -658,9 +689,9 @@ impl Ledger {
     pub fn merge_sessions(&mut self, others: &BTreeMap<String, Session>) {
         for (group, other) in others {
             let mine = self.sessions.entry(group.clone()).or_default();
-            let before = mine.number;
+            let before = mine.begun();
             mine.merge(other);
-            if mine.number != before {
+            if mine.begun() != before {
                 self.warned.remove(group);
                 self.announced.remove(group);
             }
@@ -682,14 +713,14 @@ impl Ledger {
         if self.may_start(g, rule, &state, now) {
             return None;
         }
-        Some(self.next_start(g, rule, &state, ended))
+        Some(self.next_start(rule, &state, ended))
     }
 
     /// Seconds of the session's limit and of when it closes: its minutes,
     /// and the time to finish, with the time given and taken away since the
-    /// last break. A session beyond the day's number is only the time given.
+    /// last one ended. An extra session is only the time given.
     pub fn session_bounds(&self, group: &Group, rule: Sessions, state: &Session) -> (u64, u64) {
-        let regular = state.number <= rule.per_day;
+        let regular = !state.extra_only;
         let base = if regular {
             u64::from(rule.minutes) * 60
         } else {
@@ -716,26 +747,24 @@ impl Ledger {
         extra.saturating_sub(less)
     }
 
-    /// Whether a new session may begin: the break is over, and there's a
-    /// session left today or more time was given.
-    fn may_start(&self, group: &Group, rule: Sessions, state: &Session, now: i64) -> bool {
-        let Some(ended) = state.ended else {
-            return false;
-        };
-        let left = state.number < rule.per_day || self.pending(&group.name, state) > 0;
-        left && now >= ended + i64::from(rule.break_minutes) * 60
+    /// Whether the next regular session may begin: the break is over and
+    /// the day has one left.
+    fn regular_due(&self, rule: Sessions, state: &Session, now: i64) -> bool {
+        state.ended.is_some_and(|ended| {
+            state.number < rule.per_day && now >= ended + i64::from(rule.break_minutes) * 60
+        })
     }
 
-    /// When the next session may begin, if one is left.
-    fn next_start(
-        &self,
-        group: &Group,
-        rule: Sessions,
-        state: &Session,
-        ended: i64,
-    ) -> Option<i64> {
-        let left = state.number < rule.per_day || self.pending(&group.name, state) > 0;
-        left.then_some(ended + i64::from(rule.break_minutes) * 60)
+    /// Whether a session may begin now, for a group whose last one ended:
+    /// the next regular one, or an extra one for more time given since.
+    fn may_start(&self, group: &Group, rule: Sessions, state: &Session, now: i64) -> bool {
+        state.ended.is_some()
+            && (self.regular_due(rule, state, now) || self.pending(&group.name, state) > 0)
+    }
+
+    /// When the next regular session may begin, if the day has one left.
+    fn next_start(&self, rule: Sessions, state: &Session, ended: i64) -> Option<i64> {
+        (state.number < rule.per_day).then_some(ended + i64::from(rule.break_minutes) * 60)
     }
 
     fn review_session(
@@ -748,7 +777,7 @@ impl Ledger {
     ) {
         let name = &group.name;
         let state = self.session(name);
-        if state.number == 0 {
+        if state.begun() == 0 {
             return;
         }
         if state.ended.is_some() {
@@ -780,7 +809,7 @@ impl Ledger {
                 self.sessions.insert(name.clone(), ended);
                 review.notices.push(Notice::BreakStarted {
                     group: name.clone(),
-                    until: self.next_start(group, rule, &ended, now),
+                    until: self.next_start(rule, &ended, now),
                 });
                 review.closed.push(name.clone());
             }
@@ -1384,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn more_time_lengthens_the_running_session_or_the_next_one() {
+    fn more_time_lengthens_the_session_or_opens_one_during_a_break() {
         let l = sessions_group();
         let mut ledger = Ledger::new(day(10));
         play(&mut ledger, &l, 0, 20);
@@ -1396,38 +1425,67 @@ mod tests {
         let (_, closed) = play(&mut ledger, &l, 49 * 60, 1);
         assert!(closed);
 
-        // +20 more during the break: for the second session only.
+        // +10 during the break: a session of just those 10 minutes, now,
+        // with no time to finish, then a new break.
         let ended = ledger.session("Games").ended.unwrap();
-        ledger.set_extra([("Games".to_owned(), minutes(40))].into());
+        ledger.set_extra([("Games".to_owned(), minutes(30))].into());
+        let soon = ended + 10 * 60;
+        assert_eq!(
+            ledger.break_until(&l, "Games", soon),
+            None,
+            "open for the extra time"
+        );
+        let (notices, closed) = play(&mut ledger, &l, soon, 9);
+        assert!(!closed);
+        assert!(notices.contains(&Notice::SessionWarning {
+            group: "Games".into(),
+            minutes_left: 5
+        }));
+        let (notices, closed) = play(&mut ledger, &l, soon + 9 * 60, 1);
+        assert!(closed);
+        let session = ledger.session("Games");
+        assert_eq!(
+            (session.number, session.extras, session.extra_only),
+            (1, 1, true)
+        );
+        let extra_ended = session.ended.unwrap();
+        assert!(notices.contains(&Notice::BreakStarted {
+            group: "Games".into(),
+            until: Some(extra_ended + 3600)
+        }));
+
+        // Then the second regular session: 30 and 15 to finish.
+        let start = extra_ended + 3600;
+        let (_, closed) = play(&mut ledger, &l, start, 44);
+        assert!(!closed);
+        let (_, closed) = play(&mut ledger, &l, start + 44 * 60, 1);
+        assert!(closed);
+        assert_eq!(ledger.session("Games").number, 2);
+
+        // +20 given during a break but used only once it's over: the next
+        // regular session is that much longer (30 + 20, the time to finish
+        // counting toward it).
+        let ended = ledger.session("Games").ended.unwrap();
+        ledger.set_extra([("Games".to_owned(), minutes(50))].into());
         let start = ended + 3600;
         let (_, closed) = play(&mut ledger, &l, start, 49);
         assert!(!closed);
         let (_, closed) = play(&mut ledger, &l, start + 49 * 60, 1);
         assert!(closed);
-        // The third has no time given: 30 and 15 to finish.
-        let start = ledger.session("Games").ended.unwrap() + 3600;
-        let (_, closed) = play(&mut ledger, &l, start, 44);
-        assert!(!closed);
-        let (_, closed) = play(&mut ledger, &l, start + 44 * 60, 1);
-        assert!(closed);
+        assert_eq!(ledger.session("Games").number, 3);
+        assert!(!ledger.session("Games").extra_only);
 
-        // After the last session, more time opens one more, after the break.
-        let mut ledger = Ledger::new(day(10));
-        let mut start = 0;
-        for _ in 0..3 {
-            play(&mut ledger, &l, start, 45);
-            start += 45 * 60 + 3600;
-        }
+        // After the last session, more time also opens a session straight away.
         let ended = ledger.session("Games").ended.unwrap();
         assert_eq!(ledger.break_until(&l, "Games", ended + 7200), Some(None));
-        ledger.set_extra([("Games".to_owned(), minutes(10))].into());
-        assert_eq!(
-            ledger.break_until(&l, "Games", ended + 60),
-            Some(Some(ended + 3600))
-        );
-        let (_, closed) = play(&mut ledger, &l, ended + 3600, 10);
+        ledger.set_extra([("Games".to_owned(), minutes(60))].into());
+        assert_eq!(ledger.break_until(&l, "Games", ended + 60), None);
+        let (_, closed) = play(&mut ledger, &l, ended + 60, 9);
+        assert!(!closed);
+        let (_, closed) = play(&mut ledger, &l, ended + 60 + 9 * 60, 1);
         assert!(closed, "10 minutes given, with no time to finish");
-        assert_eq!(ledger.session("Games").number, 4);
+        let after = ledger.session("Games").ended.unwrap() + 7200;
+        assert_eq!(ledger.break_until(&l, "Games", after), Some(None));
     }
 
     #[test]
