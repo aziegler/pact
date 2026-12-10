@@ -8,7 +8,7 @@ use pact_core::{Limits, NIGHT_DELAY};
 use super::device_picker::{DevicePicker, chosen};
 use super::programs::ProgramList;
 use crate::api::{
-    self, Allowance, AppRow, ConfigView, Created, Device, Event, Extension, UsageRow,
+    self, Allowance, AppRow, ConfigView, Created, Device, Event, Extension, SessionsView, UsageRow,
 };
 use crate::util::{ago, budget_today, duration, now, when};
 use crate::{Failure, use_me, use_viewing};
@@ -64,16 +64,18 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
         let range = format!("from={today}&to={today}&user={user}");
         let usage = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
         let extra = api::get::<Vec<Extension>>(&format!("/api/extensions?{range}")).await?;
+        let sessions =
+            api::get::<SessionsView>(&format!("/api/sessions?day={today}&user={user}")).await?;
         // Members give themselves time from a daily allowance.
         let allowance = if approver || !mine {
             None
         } else {
             Some(api::get::<Allowance>(&format!("/api/allowance?day={today}")).await?)
         };
-        Ok::<_, api::ApiError>((usage, extra, allowance))
+        Ok::<_, api::ApiError>((usage, extra, allowance, sessions))
     });
 
-    let (rows, extensions, allowance) = match &*data.read() {
+    let (rows, extensions, allowance, sessions) = match &*data.read() {
         None => {
             return rsx! { section { class: "card", h2 { "Today" } p { class: "loading", "Loading…" } } };
         }
@@ -131,6 +133,9 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
                     seconds,
                     limit: limit.map(|l| (l as i32 + extra.get(&name).copied().unwrap_or(0)).max(0) as u32),
                     extra: extra.get(&name).copied().unwrap_or(0),
+                }
+                if let Some(text) = session_text(&limits, &sessions, &name) {
+                    p { class: "muted small session", "{text}" }
                 }
                 if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
                     MoreTime {
@@ -311,6 +316,46 @@ fn totals(rows: &[UsageRow]) -> BTreeMap<String, u64> {
     totals
 }
 
+/// For a group used in sessions: which session it's in, or until when it's
+/// on a break. Sessions count every device of the person.
+fn session_text(limits: &Limits, view: &SessionsView, group: &str) -> Option<String> {
+    let rule = limits.groups.iter().find(|g| g.name == group)?.sessions?;
+    let session = view.groups.get(group).copied().unwrap_or_default();
+    let per_day = rule.per_day;
+    let plural = if per_day == 1 { "session" } else { "sessions" };
+    Some(match session.ended {
+        _ if session.number == 0 => format!(
+            "{per_day} {plural} of {} min today, with {} min breaks. None started yet.",
+            rule.minutes, rule.break_minutes
+        ),
+        None => format!(
+            "Session {} of {per_day}: {} of {} min used.",
+            session.number,
+            session.used / 60,
+            rule.minutes
+        ),
+        Some(ended) => {
+            let until = ended + i64::from(rule.break_minutes) * 60;
+            if session.number >= per_day {
+                format!("All {per_day} {plural} used today.")
+            } else if until > view.now {
+                format!(
+                    "Session {} of {per_day} done. Break until {}.",
+                    session.number,
+                    crate::util::local(until)
+                        .map(|t| t.format("%H:%M").to_string())
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "Session {} of {per_day} done. The next one can start now.",
+                    session.number
+                )
+            }
+        }
+    })
+}
+
 /// Configured groups first, in their order, then anything else that was used.
 fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u64, Option<u32>)> {
     let mut items: Vec<_> = limits
@@ -320,7 +365,11 @@ fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u6
             (
                 g.name.clone(),
                 used.get(&g.name).copied().unwrap_or(0),
-                Some(g.daily_minutes),
+                // With sessions, the day is all of them.
+                Some(match g.sessions {
+                    Some(s) => s.per_day.saturating_mul(s.minutes),
+                    None => g.daily_minutes,
+                }),
             )
         })
         .collect();

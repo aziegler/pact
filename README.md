@@ -179,6 +179,19 @@ device token), today's usage and unsent reports (`state.json`), and the log
 | `counting` | `foreground`: while on screen and someone is active. `running`: whenever open, for things watched without touching the keyboard | `foreground` |
 | `warn_minutes` | Warnings before the allowance runs out | `[15, 5]` |
 | `grace_minutes` | Extra minutes after the limit before closing, such as to finish a match | `0` |
+| `sessions` | Use in sessions with forced breaks instead of `daily_minutes` (see below) | none |
+
+`sessions` is `{"per_day": 3, "minutes": 30, "break_minutes": 60}`: three
+sessions of 30 minutes, each followed by the group's `grace_minutes` to finish,
+then at least an hour with its apps closed. A session starts at the first use
+and only ends once its time is used up: stopping early keeps it going, so time
+isn't lost. Warnings come before each session's end. More time given during a
+session lengthens it (as with daily limits, the time to finish counts toward
+it); given during a break, it's for the next one; given after the last
+session, it opens one more of that length after the break. Sessions are shared
+by the person's devices, through the server: a break on the PC holds on the
+phone. Devices from before sessions refuse rules that use them, until they
+update.
 
 And for all groups:
 

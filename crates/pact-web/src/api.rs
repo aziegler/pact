@@ -286,3 +286,10 @@ pub async fn downloads() -> Option<Downloads> {
 pub struct Saved {
     pub version: u64,
 }
+
+/// Where someone's groups used in sessions are today.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SessionsView {
+    pub now: i64,
+    pub groups: std::collections::BTreeMap<String, pact_core::Session>,
+}

@@ -85,6 +85,16 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_at ON events (at);
 
+-- Where each device's groups used in sessions are, per day: devices follow
+-- the furthest along, so a break on one holds on the others.
+CREATE TABLE IF NOT EXISTS group_sessions (
+    device_id INTEGER NOT NULL REFERENCES devices (id),
+    day       TEXT NOT NULL,
+    grp       TEXT NOT NULL,
+    state     TEXT NOT NULL,
+    PRIMARY KEY (device_id, day, grp)
+);
+
 -- Names the dashboard shows for what devices record, set by approvers.
 -- Devices keep recording the raw name.
 CREATE TABLE IF NOT EXISTS program_names (

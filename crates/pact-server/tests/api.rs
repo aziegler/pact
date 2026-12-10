@@ -1684,3 +1684,59 @@ async fn approvers_name_what_devices_record() {
     let (_, names, _) = t.call("GET", "/api/names", Some(&him), None).await;
     assert_eq!(names["labels"], json!({}));
 }
+
+#[tokio::test]
+async fn devices_share_their_sessions_with_the_owners_other_devices() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let pc = enrol(&t, &parent).await;
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "Phone"})),
+        )
+        .await;
+    let phone = format!("device:{}", body["token"].as_str().unwrap());
+    let now = chrono::Utc::now().timestamp();
+    let report = |token: String, sessions: Value| {
+        let t = &t;
+        async move {
+            t.call(
+                "POST",
+                "/api/device/report",
+                Some(&token),
+                Some(json!({
+                    "device_time": now,
+                    "usage": [{"day": "2026-12-04", "seconds": {}, "sessions": sessions}]
+                })),
+            )
+            .await
+        }
+    };
+    // The PC ended its first session of Games.
+    let (status, _, _) = report(
+        pc.clone(),
+        json!({"Games": {"number": 1, "used": 2700, "ended": now}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The phone hears of it with its next answer.
+    let (_, answer, _) = report(phone.clone(), json!({})).await;
+    assert_eq!(answer["sessions"]["day"], "2026-12-04");
+    assert_eq!(answer["sessions"]["groups"]["Games"]["number"], 1);
+    assert_eq!(answer["sessions"]["groups"]["Games"]["ended"], now);
+    // Not its own: the PC's answer leaves the PC out.
+    let (_, answer, _) = report(pc.clone(), json!({})).await;
+    assert_eq!(answer["sessions"]["groups"], json!({}));
+
+    // The dashboard sees the furthest along.
+    report(phone.clone(), json!({"Games": {"number": 2, "used": 300}})).await;
+    let (_, sessions, _) = t
+        .call("GET", "/api/sessions?day=2026-12-04", Some(&parent), None)
+        .await;
+    assert_eq!(sessions["groups"]["Games"]["number"], 2);
+    assert_eq!(sessions["groups"]["Games"]["used"], 300);
+}

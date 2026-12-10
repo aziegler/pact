@@ -98,6 +98,25 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
         } else {
             String::new()
         };
+        if let Some(rule) = group.sessions {
+            let session = state.ledger.session(&group.name);
+            let now = match session.ended {
+                Some(ended) => format!(
+                    ", ended {} (break of {} min)",
+                    crate::clock::local(ended, state.zone.as_ref()).format("%H:%M"),
+                    rule.break_minutes
+                ),
+                None => format!(", {} min used", session.used / 60),
+            };
+            line(format!(
+                "  {:<16} {:>3} minutes today{shared}; session {} of {}{now}",
+                group.name,
+                used / 60,
+                session.number,
+                rule.per_day
+            ));
+            continue;
+        }
         line(format!(
             "  {:<16} {:>3} of {}{more} minutes{shared}",
             group.name,

@@ -5,6 +5,7 @@ use chrono::{NaiveTime, Weekday};
 use dioxus::prelude::*;
 use pact_core::{
     Counting, Group, Limits, NightWindow, OTHERS_GROUP, Others, Rules as RuleSet, Schedule,
+    Sessions,
 };
 
 use crate::api::{self, Allowance, ConfigVersion, Created, Device, Saved};
@@ -360,6 +361,7 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                         counting: Counting::Foreground,
                         warn_minutes: vec![15, 5],
                         grace_minutes: 0,
+                        sessions: None,
                     });
                 },
                 "Add a group"
@@ -474,10 +476,60 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                         onchange: move |e| draft.write().limits.groups[index].name = e.value().trim().to_owned(),
                     }
                 }
-                label { "Minutes a day"
-                    NumberField { value: group.daily_minutes, on_change: move |n| draft.write().limits.groups[index].daily_minutes = n }
+                label { "Limit"
+                    select {
+                        value: if group.sessions.is_some() { "sessions" } else { "daily" },
+                        onchange: move |e| {
+                            let mut rules = draft.write();
+                            let g = &mut rules.limits.groups[index];
+                            g.sessions = (e.value() == "sessions").then(|| Sessions {
+                                per_day: 3,
+                                minutes: (g.daily_minutes / 3).clamp(1, 24 * 60),
+                                break_minutes: 60,
+                            });
+                        },
+                        option { value: "daily", "Minutes a day" }
+                        option { value: "sessions", "Sessions with breaks" }
+                    }
                 }
-                label { "Extra minutes to finish"
+                if let Some(sessions) = group.sessions {
+                    label { "Sessions a day"
+                        NumberField {
+                            value: sessions.per_day,
+                            on_change: move |n| {
+                                if let Some(s) = draft.write().limits.groups[index].sessions.as_mut() {
+                                    s.per_day = n;
+                                }
+                            },
+                        }
+                    }
+                    label { "Minutes each"
+                        NumberField {
+                            value: sessions.minutes,
+                            on_change: move |n| {
+                                if let Some(s) = draft.write().limits.groups[index].sessions.as_mut() {
+                                    s.minutes = n;
+                                }
+                            },
+                        }
+                    }
+                    label { "Break after each (minutes)"
+                        NumberField {
+                            value: sessions.break_minutes,
+                            on_change: move |n| {
+                                if let Some(s) = draft.write().limits.groups[index].sessions.as_mut() {
+                                    s.break_minutes = n;
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    label { "Minutes a day"
+                        NumberField { value: group.daily_minutes, on_change: move |n| draft.write().limits.groups[index].daily_minutes = n }
+                    }
+                }
+                label {
+                    if group.sessions.is_some() { "Extra minutes to finish each" } else { "Extra minutes to finish" }
                     NumberField { value: group.grace_minutes, on_change: move |n| draft.write().limits.groups[index].grace_minutes = n }
                 }
                 label { "Warn before (minutes)"

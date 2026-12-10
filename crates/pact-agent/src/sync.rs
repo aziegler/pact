@@ -36,6 +36,9 @@ pub struct DayUsage {
     /// Left out when zero, for servers from before it existed.
     #[serde(skip_serializing_if = "is_zero")]
     pub recounts: u32,
+    /// Where groups used in sessions are, so other devices follow.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, pact_core::Session>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -83,6 +86,15 @@ pub struct Answer {
     /// What the server holds for this device on its latest day.
     #[serde(default)]
     pub own: Option<Own>,
+    /// Sessions the other devices know of, for groups used in sessions.
+    #[serde(default)]
+    pub sessions: Option<SharedSessions>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SharedSessions {
+    pub day: NaiveDate,
+    pub groups: BTreeMap<String, pact_core::Session>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -401,6 +413,7 @@ mod tests {
                 seconds: BTreeMap::from([("Games".to_owned(), 60)]),
                 apps: BTreeMap::from([("game".to_owned(), 60)]),
                 recounts: 0,
+                sessions: BTreeMap::new(),
             }],
             events: vec![
                 ReportEvent {

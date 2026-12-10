@@ -19,7 +19,7 @@ pub mod signed_key {
 
 pub use budget::{
     Counting, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, NIGHT_DELAY, Notice,
-    OTHER_APPS, OTHERS_GROUP, Others, Review, is_protected,
+    OTHER_APPS, OTHERS_GROUP, Others, Review, Session, Sessions, is_protected,
 };
 pub use event::EventKind;
 pub use names::default_label;

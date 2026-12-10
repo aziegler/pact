@@ -71,9 +71,71 @@ pub struct Group {
     #[serde(default = "default_warn_minutes")]
     pub warn_minutes: Vec<u32>,
     /// Extra minutes of use after the limit before the apps are closed, such
-    /// as time to finish a match.
+    /// as time to finish a match. With sessions, after each one.
     #[serde(default)]
     pub grace_minutes: u32,
+    /// Use in sessions with a break between them, in place of the daily
+    /// limit. Left out when unset, so rules without it read as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Sessions>,
+}
+
+/// A few sessions a day, such as 3 of 30 minutes (plus the group's time to
+/// finish), with at least an hour's break after each. A session only ends
+/// once its time is used up; stopping early keeps it going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sessions {
+    pub per_day: u32,
+    /// Minutes of use in each, before its time to finish.
+    pub minutes: u32,
+    /// Minutes the apps stay closed after a session, at least.
+    pub break_minutes: u32,
+}
+
+/// Where a group's sessions are today, the same on every device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Session {
+    /// Sessions begun today; this is the latest. 0 before the first.
+    pub number: u32,
+    /// Seconds used in it, time to finish included.
+    pub used: u64,
+    /// When its time ran out and the apps closed (Unix time), starting the
+    /// break. None while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<i64>,
+    /// The day's more time and less time that went to earlier sessions:
+    /// time given during a session is for that session, and during a break
+    /// for the next one.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub extra_base: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub less_base: u64,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Session {
+    /// Takes in what another device knows: the furthest along wins. Two
+    /// devices used at once each count their own time, so the larger counts.
+    pub fn merge(&mut self, other: &Session) {
+        if other.number > self.number {
+            *self = *other;
+            return;
+        }
+        if other.number < self.number {
+            return;
+        }
+        self.used = self.used.max(other.used);
+        self.ended = match (self.ended, other.ended) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.extra_base = self.extra_base.max(other.extra_base);
+        self.less_base = self.less_base.max(other.less_base);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -167,6 +229,13 @@ impl Limits {
             if let Some(&m) = group.warn_minutes.iter().find(|m| !(1..=120).contains(*m)) {
                 return Err(ConfigError::WarnOutOfRange(m));
             }
+            if let Some(s) = &group.sessions
+                && (!(1..=24).contains(&s.per_day)
+                    || !(1..=24 * 60).contains(&s.minutes)
+                    || !(1..=24 * 60).contains(&s.break_minutes))
+            {
+                return Err(ConfigError::SessionsOutOfRange(group.name.clone()));
+            }
         }
         if let Some(others) = &self.others {
             if others.daily_minutes > 24 * 60 {
@@ -217,6 +286,7 @@ impl Limits {
                 counting: Counting::Foreground,
                 warn_minutes: others.warn_minutes.clone(),
                 grace_minutes: others.grace_minutes,
+                sessions: None,
             });
         }
         all
@@ -258,8 +328,29 @@ pub const OTHER_APPS: &str = "(other programs)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    Warning { group: String, minutes_left: u32 },
-    LimitReached { group: String, grace_minutes: u32 },
+    Warning {
+        group: String,
+        minutes_left: u32,
+    },
+    LimitReached {
+        group: String,
+        grace_minutes: u32,
+    },
+    /// The same, for the running session of a group used in sessions.
+    SessionWarning {
+        group: String,
+        minutes_left: u32,
+    },
+    SessionOver {
+        group: String,
+        grace_minutes: u32,
+    },
+    /// A session's time is up and its apps close: they open again at
+    /// `until` (Unix time), or tomorrow when that was the last one.
+    BreakStarted {
+        group: String,
+        until: Option<i64>,
+    },
 }
 
 /// One day's usage, and which notices that day has already given, so a
@@ -283,6 +374,9 @@ pub struct Ledger {
     /// groups counted whenever open.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub apps: BTreeMap<String, u64>,
+    /// Sessions of groups used in sessions, as far as any device knows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, Session>,
     /// The smallest warning threshold given per group.
     #[serde(default)]
     warned: BTreeMap<String, u32>,
@@ -315,6 +409,7 @@ impl Ledger {
             extra: BTreeMap::new(),
             less: BTreeMap::new(),
             apps: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             warned: BTreeMap::new(),
             announced: BTreeSet::new(),
             recounts: 0,
@@ -447,11 +542,16 @@ impl Ledger {
         self.seconds.get(group).copied().unwrap_or(0)
     }
 
-    /// Decides what to say and what to close. Notices only go to groups in
-    /// use right now, so nobody is warned about an app they haven't opened.
-    pub fn review(&mut self, limits: &Limits, active: &BTreeSet<String>) -> Review {
+    /// Decides what to say and what to close at `now` (Unix time). Notices
+    /// only go to groups in use right now, so nobody is warned about an app
+    /// they haven't opened.
+    pub fn review(&mut self, limits: &Limits, active: &BTreeSet<String>, now: i64) -> Review {
         let mut review = Review::default();
         for group in &limits.budgets() {
+            if let Some(rule) = group.sessions {
+                self.review_session(group, rule, active, now, &mut review);
+                continue;
+            }
             let used = self.used(&group.name);
             let in_use = active.contains(&group.name);
             let extra = self.extra(&group.name);
@@ -511,6 +611,209 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// Starts a session where one may start, and counts `seconds` of use
+    /// toward the running one, for groups used in sessions. Called with the
+    /// groups in use, as for [`Ledger::add`].
+    pub fn track_sessions(
+        &mut self,
+        limits: &Limits,
+        active: &BTreeSet<String>,
+        seconds: u64,
+        now: i64,
+    ) {
+        for group in &limits.groups {
+            let Some(rule) = group.sessions else {
+                continue;
+            };
+            if !active.contains(&group.name) {
+                continue;
+            }
+            let state = self.session(&group.name);
+            if state.number == 0 || state.ended.is_some() {
+                if state.number > 0 && !self.may_start(group, rule, &state, now) {
+                    // On a break: the apps are being closed.
+                    continue;
+                }
+                self.sessions.insert(
+                    group.name.clone(),
+                    Session {
+                        number: state.number + 1,
+                        used: 0,
+                        ended: None,
+                        extra_base: state.extra_base,
+                        less_base: state.less_base,
+                    },
+                );
+                self.warned.remove(&group.name);
+                self.announced.remove(&group.name);
+            }
+            if let Some(session) = self.sessions.get_mut(&group.name) {
+                session.used += seconds;
+            }
+        }
+    }
+
+    /// Takes in the sessions other devices know of.
+    pub fn merge_sessions(&mut self, others: &BTreeMap<String, Session>) {
+        for (group, other) in others {
+            let mine = self.sessions.entry(group.clone()).or_default();
+            let before = mine.number;
+            mine.merge(other);
+            if mine.number != before {
+                self.warned.remove(group);
+                self.announced.remove(group);
+            }
+        }
+    }
+
+    /// The group's session today; number 0 before the first.
+    pub fn session(&self, group: &str) -> Session {
+        self.sessions.get(group).copied().unwrap_or_default()
+    }
+
+    /// When the group's apps open again, for a group on a break: None when
+    /// it's open, `Some(None)` when there's no session left today.
+    pub fn break_until(&self, limits: &Limits, group: &str, now: i64) -> Option<Option<i64>> {
+        let g = limits.groups.iter().find(|g| g.name == group)?;
+        let rule = g.sessions?;
+        let state = self.session(group);
+        let ended = state.ended?;
+        if self.may_start(g, rule, &state, now) {
+            return None;
+        }
+        Some(self.next_start(g, rule, &state, ended))
+    }
+
+    /// Seconds of the session's limit and of when it closes: its minutes,
+    /// and the time to finish, with the time given and taken away since the
+    /// last break. A session beyond the day's number is only the time given.
+    pub fn session_bounds(&self, group: &Group, rule: Sessions, state: &Session) -> (u64, u64) {
+        let regular = state.number <= rule.per_day;
+        let base = if regular {
+            u64::from(rule.minutes) * 60
+        } else {
+            0
+        };
+        let grace = if regular {
+            u64::from(group.grace_minutes) * 60
+        } else {
+            0
+        };
+        let extra = self.extra(&group.name).saturating_sub(state.extra_base);
+        let less = self.less(&group.name).saturating_sub(state.less_base);
+        let limit = (base + extra).saturating_sub(less);
+        let close = (base + grace)
+            .saturating_sub(less.saturating_sub(extra))
+            .max(limit);
+        (limit, close)
+    }
+
+    /// More time given since the last session ended, net of time taken away.
+    fn pending(&self, group: &str, state: &Session) -> u64 {
+        let extra = self.extra(group).saturating_sub(state.extra_base);
+        let less = self.less(group).saturating_sub(state.less_base);
+        extra.saturating_sub(less)
+    }
+
+    /// Whether a new session may begin: the break is over, and there's a
+    /// session left today or more time was given.
+    fn may_start(&self, group: &Group, rule: Sessions, state: &Session, now: i64) -> bool {
+        let Some(ended) = state.ended else {
+            return false;
+        };
+        let left = state.number < rule.per_day || self.pending(&group.name, state) > 0;
+        left && now >= ended + i64::from(rule.break_minutes) * 60
+    }
+
+    /// When the next session may begin, if one is left.
+    fn next_start(
+        &self,
+        group: &Group,
+        rule: Sessions,
+        state: &Session,
+        ended: i64,
+    ) -> Option<i64> {
+        let left = state.number < rule.per_day || self.pending(&group.name, state) > 0;
+        left.then_some(ended + i64::from(rule.break_minutes) * 60)
+    }
+
+    fn review_session(
+        &mut self,
+        group: &Group,
+        rule: Sessions,
+        active: &BTreeSet<String>,
+        now: i64,
+        review: &mut Review,
+    ) {
+        let name = &group.name;
+        let state = self.session(name);
+        if state.number == 0 {
+            return;
+        }
+        if state.ended.is_some() {
+            if !self.may_start(group, rule, &state, now) {
+                review.closed.push(name.clone());
+            }
+            return;
+        }
+        let in_use = active.contains(name);
+        let (limit, close) = self.session_bounds(group, rule, &state);
+        let used = state.used;
+        if used >= limit {
+            if in_use && self.announced.insert(name.clone()) {
+                review.notices.push(Notice::SessionOver {
+                    group: name.clone(),
+                    grace_minutes: u32::try_from(close.saturating_sub(used).div_ceil(60))
+                        .unwrap_or(u32::MAX),
+                });
+            }
+            if used >= close {
+                let extra = self.extra(name);
+                let less = self.less(name);
+                let ended = Session {
+                    ended: Some(now),
+                    extra_base: extra,
+                    less_base: less,
+                    ..state
+                };
+                self.sessions.insert(name.clone(), ended);
+                review.notices.push(Notice::BreakStarted {
+                    group: name.clone(),
+                    until: self.next_start(group, rule, &ended, now),
+                });
+                review.closed.push(name.clone());
+            }
+            return;
+        }
+        if !in_use {
+            return;
+        }
+        let remaining = limit - used;
+        let Some(threshold) = group
+            .warn_minutes
+            .iter()
+            .copied()
+            .filter(|&minutes| u64::from(minutes) * 60 >= remaining)
+            .min()
+        else {
+            return;
+        };
+        if self
+            .warned
+            .get(name)
+            .is_some_and(|&given| threshold >= given)
+        {
+            return;
+        }
+        self.warned.insert(name.clone(), threshold);
+        review.notices.push(Notice::SessionWarning {
+            group: name.clone(),
+            minutes_left: u32::try_from(remaining.div_ceil(60)).unwrap_or(u32::MAX),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +826,7 @@ mod tests {
             counting: Counting::Foreground,
             warn_minutes: vec![15, 5],
             grace_minutes,
+            sessions: None,
         }
     }
 
@@ -580,29 +884,29 @@ mod tests {
         let games = active(&["Games"]);
 
         ledger.add("Games", minutes(44));
-        assert_eq!(ledger.review(&l, &games), Review::default());
+        assert_eq!(ledger.review(&l, &games, 0), Review::default());
 
         ledger.add("Games", minutes(1));
         // In the warning zone but not in use: nothing, and nothing is spent.
-        assert_eq!(ledger.review(&l, &active(&[])), Review::default());
+        assert_eq!(ledger.review(&l, &active(&[]), 0), Review::default());
         assert_eq!(
-            ledger.review(&l, &games).notices,
+            ledger.review(&l, &games, 0).notices,
             vec![Notice::Warning {
                 group: "Games".into(),
                 minutes_left: 15
             }]
         );
-        assert_eq!(ledger.review(&l, &games), Review::default());
+        assert_eq!(ledger.review(&l, &games, 0), Review::default());
 
         ledger.add("Games", minutes(10) + 30);
         assert_eq!(
-            ledger.review(&l, &games).notices,
+            ledger.review(&l, &games, 0).notices,
             vec![Notice::Warning {
                 group: "Games".into(),
                 minutes_left: 5
             }]
         );
-        assert_eq!(ledger.review(&l, &games), Review::default());
+        assert_eq!(ledger.review(&l, &games, 0), Review::default());
     }
 
     #[test]
@@ -611,10 +915,10 @@ mod tests {
         let mut ledger = Ledger::new(day(4));
         let games = active(&["Games"]);
         ledger.add("Games", minutes(56));
-        ledger.review(&l, &games);
+        ledger.review(&l, &games, 0);
 
         ledger.add("Games", minutes(4));
-        let review = ledger.review(&l, &games);
+        let review = ledger.review(&l, &games, 0);
         assert_eq!(
             review.notices,
             vec![Notice::LimitReached {
@@ -625,10 +929,10 @@ mod tests {
         assert!(review.closed.is_empty());
 
         ledger.add("Games", minutes(29));
-        assert_eq!(ledger.review(&l, &games), Review::default());
+        assert_eq!(ledger.review(&l, &games, 0), Review::default());
 
         ledger.add("Games", minutes(1));
-        let review = ledger.review(&l, &games);
+        let review = ledger.review(&l, &games, 0);
         assert!(review.notices.is_empty(), "announced only once");
         assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
@@ -639,7 +943,7 @@ mod tests {
         let mut ledger = Ledger::new(day(4));
         ledger.add("Games", minutes(10));
         assert_eq!(
-            ledger.review(&l, &active(&[])).closed,
+            ledger.review(&l, &active(&[]), 0).closed,
             vec!["Games".to_owned()]
         );
     }
@@ -648,7 +952,7 @@ mod tests {
     fn zero_minutes_blocks_from_the_start() {
         let l = limits(vec![group("Games", 0, 0)]);
         let mut ledger = Ledger::new(day(4));
-        let review = ledger.review(&l, &active(&["Games"]));
+        let review = ledger.review(&l, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
         assert_eq!(review.notices.len(), 1);
     }
@@ -659,13 +963,13 @@ mod tests {
         let mut ledger = Ledger::new(day(4));
         ledger.add("Games", minutes(57) + 30);
         assert_eq!(
-            ledger.review(&l, &active(&["Games"])).notices,
+            ledger.review(&l, &active(&["Games"]), 0).notices,
             vec![Notice::Warning {
                 group: "Games".into(),
                 minutes_left: 3
             }]
         );
-        assert_eq!(ledger.review(&l, &active(&["Games"])), Review::default());
+        assert_eq!(ledger.review(&l, &active(&["Games"]), 0), Review::default());
     }
 
     #[test]
@@ -673,12 +977,12 @@ mod tests {
         let l = limits(vec![group("Games", 60, 0)]);
         let mut ledger = Ledger::new(day(4));
         ledger.add("Games", minutes(50));
-        assert_eq!(ledger.review(&l, &active(&["Games"])).notices.len(), 1);
+        assert_eq!(ledger.review(&l, &active(&["Games"]), 0).notices.len(), 1);
 
         let json = serde_json::to_string(&ledger).unwrap();
         let mut loaded: Ledger = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded, ledger);
-        assert_eq!(loaded.review(&l, &active(&["Games"])), Review::default());
+        assert_eq!(loaded.review(&l, &active(&["Games"]), 0), Review::default());
     }
 
     #[test]
@@ -686,7 +990,7 @@ mod tests {
         let l = limits(vec![group("Games", 60, 0), group("Video", 10, 0)]);
         let mut ledger = Ledger::new(day(4));
         ledger.add("Video", minutes(10));
-        let review = ledger.review(&l, &active(&["Games"]));
+        let review = ledger.review(&l, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Video".to_owned()]);
         assert!(review.notices.is_empty());
     }
@@ -748,11 +1052,11 @@ mod tests {
         let active = BTreeSet::from(["Games".to_owned()]);
         let mut ledger = Ledger::new(NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
         ledger.add("Games", 20 * 60);
-        assert!(ledger.review(&limits, &active).closed.is_empty());
+        assert!(ledger.review(&limits, &active, 0).closed.is_empty());
         ledger.others.insert("Games".into(), 40 * 60);
         assert_eq!(ledger.own("Games"), 20 * 60);
         assert_eq!(ledger.used("Games"), 60 * 60);
-        assert_eq!(ledger.review(&limits, &active).closed, ["Games"]);
+        assert_eq!(ledger.review(&limits, &active, 0).closed, ["Games"]);
     }
 
     #[test]
@@ -821,14 +1125,14 @@ mod tests {
         let limits = limits(vec![group("Games", 30, 0)]);
         let mut ledger = Ledger::new(day(1));
         ledger.add("Games", minutes(30));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
 
         ledger.set_extra([("Games".to_owned(), minutes(20))].into());
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert!(review.closed.is_empty());
         ledger.add("Games", minutes(16));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(
             review.notices,
             vec![Notice::Warning {
@@ -837,7 +1141,7 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(4));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
         assert!(matches!(review.notices[0], Notice::LimitReached { .. }));
     }
@@ -848,13 +1152,13 @@ mod tests {
         let limits = limits(vec![group("Games", 30, 10)]);
         let mut ledger = Ledger::new(day(1));
         ledger.add("Games", minutes(40));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
 
         // 15 more minutes: the 10 taken to finish count, so 5 are left,
         // and none to finish after them.
         ledger.set_extra([("Games".to_owned(), minutes(15))].into());
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert!(review.closed.is_empty());
         assert_eq!(
             review.notices,
@@ -864,7 +1168,7 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(5));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
         assert_eq!(
             review.notices,
@@ -880,13 +1184,13 @@ mod tests {
         let limits = limits(vec![group("Games", 30, 10)]);
         let mut ledger = Ledger::new(day(1));
         ledger.add("Games", minutes(33));
-        ledger.review(&limits, &active(&["Games"]));
+        ledger.review(&limits, &active(&["Games"]), 0);
         // The limit moves to 35; closing stays at 40, as before.
         ledger.set_extra([("Games".to_owned(), minutes(5))].into());
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert!(review.closed.is_empty());
         ledger.add("Games", minutes(2));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(
             review.notices,
             vec![Notice::LimitReached {
@@ -895,7 +1199,7 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(5));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
 
@@ -906,7 +1210,7 @@ mod tests {
         let mut ledger = Ledger::new(day(1));
         ledger.add("Games", minutes(10));
         ledger.set_less([("Games".to_owned(), minutes(15))].into());
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(
             review.notices,
             vec![Notice::Warning {
@@ -915,7 +1219,7 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(5));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(
             review.notices,
             vec![Notice::LimitReached {
@@ -924,7 +1228,7 @@ mod tests {
             }]
         );
         ledger.add("Games", minutes(10));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
     }
 
@@ -935,7 +1239,7 @@ mod tests {
         let mut ledger = Ledger::new(day(1));
         ledger.add("Games", minutes(66));
         ledger.set_less([("Games".to_owned(), minutes(105))].into());
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(
             review.notices,
             vec![Notice::LimitReached {
@@ -955,12 +1259,222 @@ mod tests {
         ledger.add("Games", minutes(44));
         assert!(
             ledger
-                .review(&limits, &active(&["Games"]))
+                .review(&limits, &active(&["Games"]), 0)
                 .closed
                 .is_empty()
         );
         ledger.add("Games", minutes(1));
-        let review = ledger.review(&limits, &active(&["Games"]));
+        let review = ledger.review(&limits, &active(&["Games"]), 0);
         assert_eq!(review.closed, vec!["Games".to_owned()]);
+    }
+
+    fn sessions_group() -> Limits {
+        let mut games = group("Games", 120, 15);
+        games.warn_minutes = vec![5];
+        games.sessions = Some(Sessions {
+            per_day: 3,
+            minutes: 30,
+            break_minutes: 60,
+        });
+        limits(vec![games])
+    }
+
+    /// Plays `minutes` one at a time from `start`, returning the notices
+    /// and whether the apps were closed at the end.
+    fn play(
+        ledger: &mut Ledger,
+        l: &Limits,
+        start: i64,
+        minutes_played: u64,
+    ) -> (Vec<Notice>, bool) {
+        let games = active(&["Games"]);
+        let mut notices = Vec::new();
+        let mut closed = false;
+        for m in 0..minutes_played {
+            let now = start + i64::try_from(m).unwrap() * 60;
+            ledger.track_sessions(l, &games, 60, now);
+            ledger.add("Games", 60);
+            let review = ledger.review(l, &games, now);
+            notices.extend(review.notices);
+            closed = !review.closed.is_empty();
+        }
+        (notices, closed)
+    }
+
+    #[test]
+    fn sessions_close_after_their_time_to_finish_then_need_a_break() {
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(10));
+        // 10:00: the first session. 30 minutes, then 15 to finish.
+        let ten = 10 * 3600;
+        let (notices, closed) = play(&mut ledger, &l, ten, 45);
+        assert!(closed);
+        assert_eq!(
+            notices,
+            vec![
+                Notice::SessionWarning {
+                    group: "Games".into(),
+                    minutes_left: 5
+                },
+                Notice::SessionOver {
+                    group: "Games".into(),
+                    grace_minutes: 15
+                },
+                Notice::BreakStarted {
+                    group: "Games".into(),
+                    until: Some(ten + 44 * 60 + 3600)
+                },
+            ]
+        );
+        // The daily limit (2 hours) doesn't apply; the session does.
+        assert_eq!(ledger.session("Games").number, 1);
+
+        // Half an hour later, still on a break: closed, nothing counted.
+        let during = ten + 75 * 60;
+        ledger.track_sessions(&l, &active(&["Games"]), 60, during);
+        assert_eq!(ledger.session("Games").used, 45 * 60);
+        assert_eq!(
+            ledger.review(&l, &active(&["Games"]), during).closed,
+            vec!["Games".to_owned()]
+        );
+        assert_eq!(
+            ledger.break_until(&l, "Games", during),
+            Some(Some(ten + 44 * 60 + 3600))
+        );
+
+        // After the hour, the second session.
+        let after = ten + 44 * 60 + 3600;
+        assert_eq!(ledger.review(&l, &active(&[]), after), Review::default());
+        assert_eq!(ledger.break_until(&l, "Games", after), None);
+        let (_, closed) = play(&mut ledger, &l, after, 10);
+        assert!(!closed);
+        assert_eq!(ledger.session("Games").number, 2);
+        assert_eq!(ledger.session("Games").used, 10 * 60);
+    }
+
+    #[test]
+    fn stopping_early_keeps_the_session_and_the_last_one_closes_for_the_day() {
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(10));
+        // 20 minutes, a long pause, then 25 more: still the first session.
+        play(&mut ledger, &l, 0, 20);
+        let (notices, closed) = play(&mut ledger, &l, 4 * 3600, 25);
+        assert_eq!(ledger.session("Games").number, 1);
+        assert!(closed, "20 + 25 is the session and its time to finish");
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::BreakStarted { .. }))
+        );
+
+        let mut start = 4 * 3600 + 25 * 60 + 3600;
+        for _ in 0..2 {
+            play(&mut ledger, &l, start, 45);
+            start += 45 * 60 + 3600;
+        }
+        assert_eq!(ledger.session("Games").number, 3);
+        let ended = ledger.session("Games").ended.unwrap();
+        // No session left: closed for the rest of the day.
+        let later = ended + 5 * 3600;
+        assert_eq!(ledger.break_until(&l, "Games", later), Some(None));
+        assert_eq!(
+            ledger.review(&l, &active(&["Games"]), later).closed,
+            vec!["Games".to_owned()]
+        );
+    }
+
+    #[test]
+    fn more_time_lengthens_the_running_session_or_the_next_one() {
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(10));
+        play(&mut ledger, &l, 0, 20);
+        // +20 during the session: it runs to 50. As with daily limits, the
+        // time to finish counts toward it: it doesn't come on top.
+        ledger.set_extra([("Games".to_owned(), minutes(20))].into());
+        let (_, closed) = play(&mut ledger, &l, 20 * 60, 29);
+        assert!(!closed);
+        let (_, closed) = play(&mut ledger, &l, 49 * 60, 1);
+        assert!(closed);
+
+        // +20 more during the break: for the second session only.
+        let ended = ledger.session("Games").ended.unwrap();
+        ledger.set_extra([("Games".to_owned(), minutes(40))].into());
+        let start = ended + 3600;
+        let (_, closed) = play(&mut ledger, &l, start, 49);
+        assert!(!closed);
+        let (_, closed) = play(&mut ledger, &l, start + 49 * 60, 1);
+        assert!(closed);
+        // The third has no time given: 30 and 15 to finish.
+        let start = ledger.session("Games").ended.unwrap() + 3600;
+        let (_, closed) = play(&mut ledger, &l, start, 44);
+        assert!(!closed);
+        let (_, closed) = play(&mut ledger, &l, start + 44 * 60, 1);
+        assert!(closed);
+
+        // After the last session, more time opens one more, after the break.
+        let mut ledger = Ledger::new(day(10));
+        let mut start = 0;
+        for _ in 0..3 {
+            play(&mut ledger, &l, start, 45);
+            start += 45 * 60 + 3600;
+        }
+        let ended = ledger.session("Games").ended.unwrap();
+        assert_eq!(ledger.break_until(&l, "Games", ended + 7200), Some(None));
+        ledger.set_extra([("Games".to_owned(), minutes(10))].into());
+        assert_eq!(
+            ledger.break_until(&l, "Games", ended + 60),
+            Some(Some(ended + 3600))
+        );
+        let (_, closed) = play(&mut ledger, &l, ended + 3600, 10);
+        assert!(closed, "10 minutes given, with no time to finish");
+        assert_eq!(ledger.session("Games").number, 4);
+    }
+
+    #[test]
+    fn devices_share_sessions_the_furthest_along_winning() {
+        let l = sessions_group();
+        let mut pc = Ledger::new(day(10));
+        play(&mut pc, &l, 0, 45);
+        // The phone hears of the PC's session, ended: closed on it too.
+        let mut phone = Ledger::new(day(10));
+        phone.merge_sessions(&pc.sessions);
+        assert_eq!(
+            phone.review(&l, &active(&["Games"]), 50 * 60).closed,
+            vec!["Games".to_owned()]
+        );
+        // Within a session, the larger count wins.
+        let mut a = Session {
+            number: 2,
+            used: 600,
+            ..Session::default()
+        };
+        a.merge(&Session {
+            number: 2,
+            used: 900,
+            ..Session::default()
+        });
+        assert_eq!(a.used, 900);
+        a.merge(&Session {
+            number: 1,
+            used: 2000,
+            ended: Some(5),
+            ..Session::default()
+        });
+        assert_eq!((a.number, a.used, a.ended), (2, 900, None));
+    }
+
+    #[test]
+    fn sessions_are_checked() {
+        let mut l = sessions_group();
+        assert!(l.validate().is_ok());
+        l.groups[0].sessions = Some(Sessions {
+            per_day: 0,
+            minutes: 30,
+            break_minutes: 60,
+        });
+        assert!(l.validate().is_err());
+        // Rules without sessions read and write as before.
+        let json = serde_json::to_value(group("Games", 60, 0)).unwrap();
+        assert!(json.get("sessions").is_none());
     }
 }

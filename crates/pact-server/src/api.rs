@@ -53,6 +53,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
         .route("/api/apps", get(get_apps))
+        .route("/api/sessions", get(get_sessions))
         .route("/api/names", get(get_names).put(put_name))
         .route("/api/events", get(get_events))
         .route("/api/push", get(list_push).post(subscribe_push))
@@ -1133,7 +1134,14 @@ pub struct DayUsage {
     /// then move from one group to another, and go down.
     #[serde(default)]
     pub recounts: u32,
+    /// Groups used in sessions: where each is, as the device knows.
+    #[serde(default)]
+    pub sessions: BTreeMap<String, pact_core::Session>,
 }
+
+/// Groups with sessions a report may carry per day, and their longest name.
+const MAX_SESSIONS_PER_DAY: usize = 50;
+const MAX_SESSION_GROUP: usize = 120;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1154,7 +1162,12 @@ async fn device_report(
     if report.events.len() > MAX_EVENTS_PER_REPORT
         || report.usage.len() > MAX_DAYS_PER_REPORT
         || report.usage.iter().any(|day| {
-            day.apps.len() > pact_core::MAX_APPS_PER_DAY
+            day.sessions.len() > MAX_SESSIONS_PER_DAY
+                || day
+                    .sessions
+                    .keys()
+                    .any(|g| g.chars().count() > MAX_SESSION_GROUP)
+                || day.apps.len() > pact_core::MAX_APPS_PER_DAY
                 || day
                     .apps
                     .keys()
@@ -1270,6 +1283,15 @@ async fn device_report(
                 params![device.id, day.day.to_string(), app, seconds.min(24 * 3600) as i64],
             )?;
         }
+        for (group, session) in &day.sessions {
+            let state =
+                serde_json::to_string(session).map_err(|e| ApiError::Internal(e.to_string()))?;
+            transaction.execute(
+                "INSERT INTO group_sessions (device_id, day, grp, state) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (device_id, day, grp) DO UPDATE SET state = excluded.state",
+                params![device.id, day.day.to_string(), group, state],
+            )?;
+        }
     }
 
     for event in &report.events {
@@ -1356,6 +1378,14 @@ async fn device_report(
         None => (Value::Null, Value::Null),
     };
 
+    let sessions = match report.usage.iter().map(|u| u.day).max() {
+        Some(day) => {
+            let groups = shared_sessions(&transaction, device.owner, day, Some(device.id))?;
+            json!({ "day": day, "groups": groups })
+        }
+        None => Value::Null,
+    };
+
     // Whether the owner can take more time themselves today, so devices
     // only offer the "More time…" and "Later tonight…" buttons when they can.
     // Before any usage, the server's date stands in for the device's day.
@@ -1386,9 +1416,56 @@ async fn device_report(
         "own": own,
         "extra": extra,
         "less": less,
+        "sessions": sessions,
         "more_time": more_time,
         "updates": updates,
     })))
+}
+
+/// The sessions of `user`'s devices on `day`, the furthest along per group,
+/// leaving out `except`.
+fn shared_sessions(
+    db: &Connection,
+    user: i64,
+    day: NaiveDate,
+    except: Option<i64>,
+) -> ApiResult<BTreeMap<String, pact_core::Session>> {
+    let mut statement = db.prepare(
+        "SELECT grp, state FROM group_sessions
+         WHERE day = ?1 AND (?2 IS NULL OR device_id != ?2)
+           AND device_id IN (SELECT id FROM devices WHERE user_id = ?3)",
+    )?;
+    let rows = statement
+        .query_map(params![day.to_string(), except, user], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut merged: BTreeMap<String, pact_core::Session> = BTreeMap::new();
+    for (group, state) in rows {
+        if let Ok(session) = serde_json::from_str::<pact_core::Session>(&state) {
+            merged.entry(group).or_default().merge(&session);
+        }
+    }
+    Ok(merged)
+}
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    user: Option<i64>,
+    day: Option<NaiveDate>,
+}
+
+/// Where someone's groups used in sessions are on a day, today by default.
+async fn get_sessions(
+    State(state): State<Shared>,
+    user: User,
+    Query(query): Query<SessionQuery>,
+) -> ApiResult<Json<Value>> {
+    let db = state.db();
+    let zone = crate::zone::get(&db);
+    let day = query.day.unwrap_or_else(|| crate::zone::today(zone));
+    let groups = shared_sessions(&db, query.user.unwrap_or(user.id), day, None)?;
+    Ok(Json(json!({ "day": day, "now": now(), "groups": groups })))
 }
 
 /// Approvers always can; members while their daily allowance lasts.

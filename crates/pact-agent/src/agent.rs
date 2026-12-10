@@ -511,6 +511,9 @@ impl<P: Platform> Agent<P> {
         if !others_on_screen.is_empty() {
             active.insert(OTHERS_GROUP.to_owned());
         }
+        self.state
+            .ledger
+            .track_sessions(limits, &active, whole, unix);
         for group in &active {
             self.state.ledger.add(group, whole);
         }
@@ -534,11 +537,15 @@ impl<P: Platform> Agent<P> {
             self.state.ledger.add_app(program, whole);
         }
 
-        let review = self.state.ledger.review(limits, &active);
+        let review = self.state.ledger.review(limits, &active, unix);
         for notice in &review.notices {
-            let text = notice_text(notice);
+            let text = notice_text(notice, self.state.zone.as_ref());
             let group = match notice {
-                Notice::Warning { group, .. } | Notice::LimitReached { group, .. } => group,
+                Notice::Warning { group, .. }
+                | Notice::LimitReached { group, .. }
+                | Notice::SessionWarning { group, .. }
+                | Notice::SessionOver { group, .. }
+                | Notice::BreakStarted { group, .. } => group,
             };
             self.tell(unix, &text, Some(group));
         }
@@ -605,6 +612,7 @@ impl<P: Platform> Agent<P> {
                 seconds: ledger.seconds.clone(),
                 apps: ledger.apps.clone(),
                 recounts: ledger.recounts,
+                sessions: ledger.sessions.clone(),
             })
             .collect();
         usage.push(DayUsage {
@@ -612,6 +620,7 @@ impl<P: Platform> Agent<P> {
             seconds: self.state.ledger.seconds.clone(),
             apps: self.state.ledger.apps.clone(),
             recounts: self.state.ledger.recounts,
+            sessions: self.state.ledger.sessions.clone(),
         });
         let mut events: Vec<ReportEvent> = self
             .state
@@ -775,6 +784,11 @@ impl<P: Platform> Agent<P> {
         {
             self.state.ledger.others = others.seconds;
         }
+        if let Some(shared) = answer.sessions
+            && shared.day == self.state.ledger.day
+        {
+            self.state.ledger.merge_sessions(&shared.groups);
+        }
         if let Some(mut extra) = answer.extra
             && extra.day == self.state.ledger.day
         {
@@ -920,7 +934,7 @@ impl<P: Platform> Agent<P> {
     }
 }
 
-fn notice_text(notice: &Notice) -> String {
+fn notice_text(notice: &Notice, zone: Option<&crate::clock::Zone>) -> String {
     let plural = |n: u32| if n == 1 { "minute" } else { "minutes" };
     match notice {
         Notice::Warning {
@@ -941,6 +955,34 @@ fn notice_text(notice: &Notice) -> String {
             "{group}: today's limit is reached. You have {grace_minutes} more {}, then the apps will close.",
             plural(*grace_minutes)
         ),
+        Notice::SessionWarning {
+            group,
+            minutes_left,
+        } => format!(
+            "{group}: {minutes_left} {} left in this session.",
+            plural(*minutes_left)
+        ),
+        Notice::SessionOver {
+            group,
+            grace_minutes: 0,
+        } => format!("{group}: this session is over. The apps will close now."),
+        Notice::SessionOver {
+            group,
+            grace_minutes,
+        } => format!(
+            "{group}: this session is over. You have {grace_minutes} more {} to finish, then the apps will close.",
+            plural(*grace_minutes)
+        ),
+        Notice::BreakStarted {
+            group,
+            until: Some(until),
+        } => format!(
+            "{group}: break time. The apps open again at {}.",
+            crate::clock::local(*until, zone).format("%H:%M")
+        ),
+        Notice::BreakStarted { group, until: None } => {
+            format!("{group}: that was the last session today.")
+        }
     }
 }
 

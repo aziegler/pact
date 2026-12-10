@@ -130,6 +130,10 @@ pub enum ConfigError {
     DailyOutOfRange(u32),
     #[error("grace_minutes must be at most 120, got {0}")]
     GraceOutOfRange(u32),
+    #[error(
+        "group {0:?}: sessions need 1 to 24 a day, of 1 to 1440 minutes, with a break of 1 to 1440 minutes"
+    )]
+    SessionsOutOfRange(String),
     #[error("window {0} lists an empty or repeated device name")]
     BadDevices(usize),
 }
