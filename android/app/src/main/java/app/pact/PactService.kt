@@ -34,6 +34,7 @@ class PactService : AccessibilityService() {
     @Volatile private var lastPackage = ""
     private lateinit var apps: SystemApps
     private var notificationsWereOn = true
+    private var batteryWasUnrestricted = true
     private var lastCheck = 0L
 
     private val shutdown = object : BroadcastReceiver() {
@@ -129,6 +130,11 @@ class PactService : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastCheck < CHECK_MS) return
         lastCheck = now
+        val unrestricted = Battery.unrestricted(this)
+        if (!unrestricted && batteryWasUnrestricted) {
+            agent.reportProblem("Android may stop Pact to save battery: allow it to run in the background in the Pact app")
+        }
+        batteryWasUnrestricted = unrestricted
         val on = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
         if (!on && notificationsWereOn) {
             agent.reportProblem("Pact can't show its warnings: notifications are off for the app")

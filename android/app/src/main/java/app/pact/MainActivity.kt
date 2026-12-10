@@ -137,7 +137,24 @@ class MainActivity : Activity() {
             button("Open App info") { openAppSettings() }
         }
 
-        heading("4. Updates")
+        heading("4. Keep Pact running")
+        if (Battery.unrestricted(this)) {
+            text("On: Android won't stop Pact to save battery.")
+        } else {
+            text(
+                "Android may stop Pact to save battery, and then it counts nothing until it's opened again. " +
+                    "Allow it to run in the background.",
+            )
+            button("Allow") { Battery.ask(this) }
+        }
+        if (Build.MANUFACTURER.equals("samsung", ignoreCase = true)) {
+            text(
+                "On Samsung phones, also check Settings › Battery › Background usage limits: Pact must not be " +
+                    "in \"Sleeping apps\" or \"Deep sleeping apps\". Adding it to \"Never sleeping apps\" is safest.",
+            )
+        }
+
+        heading("5. Updates")
         val apk = Updates.pending(this)
         when {
             !Updates.allowed(this) -> {
