@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use serde::{Deserialize, Serialize};
 
 use crate::schedule::{ConfigError, hhmm};
@@ -76,6 +76,20 @@ pub struct Group {
     pub grace_minutes: u32,
     /// Use in sessions with a break between them, in place of the daily
     /// limit. Left out when unset, so rules without it read as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Sessions>,
+    /// Other limits on some days, such as more on weekends. On a day in
+    /// none of them, the group's own limit applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_days: Vec<DayRule>,
+}
+
+/// A group's limit on some days of the week, in place of its usual one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DayRule {
+    pub days: Vec<Weekday>,
+    pub daily_minutes: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Sessions>,
 }
@@ -246,12 +260,30 @@ impl Limits {
             if let Some(&m) = group.warn_minutes.iter().find(|m| !(1..=120).contains(*m)) {
                 return Err(ConfigError::WarnOutOfRange(m));
             }
-            if let Some(s) = &group.sessions
-                && (!(1..=24).contains(&s.per_day)
-                    || !(1..=24 * 60).contains(&s.minutes)
-                    || !(1..=24 * 60).contains(&s.break_minutes))
+            let mut seen = BTreeSet::new();
+            for rule in &group.by_days {
+                if rule.days.is_empty()
+                    || rule
+                        .days
+                        .iter()
+                        .any(|d| !seen.insert(d.num_days_from_monday()))
+                {
+                    return Err(ConfigError::BadDayRules(group.name.clone()));
+                }
+                if rule.daily_minutes > 24 * 60 {
+                    return Err(ConfigError::DailyOutOfRange(rule.daily_minutes));
+                }
+            }
+            for sessions in
+                std::iter::once(&group.sessions).chain(group.by_days.iter().map(|r| &r.sessions))
             {
-                return Err(ConfigError::SessionsOutOfRange(group.name.clone()));
+                if let Some(s) = sessions
+                    && (!(1..=24).contains(&s.per_day)
+                        || !(1..=24 * 60).contains(&s.minutes)
+                        || !(1..=24 * 60).contains(&s.break_minutes))
+                {
+                    return Err(ConfigError::SessionsOutOfRange(group.name.clone()));
+                }
             }
         }
         if let Some(others) = &self.others {
@@ -304,9 +336,20 @@ impl Limits {
                 warn_minutes: others.warn_minutes.clone(),
                 grace_minutes: others.grace_minutes,
                 sessions: None,
+                by_days: Vec::new(),
             });
         }
         all
+    }
+
+    /// The rules as they apply on the budget day `day`: each group with
+    /// its limit for that day of the week.
+    pub fn on(&self, day: NaiveDate) -> Limits {
+        let mut limits = self.clone();
+        for group in &mut limits.groups {
+            *group = group.on(day.weekday());
+        }
+        limits
     }
 
     /// The budget day that `now` belongs to.
@@ -322,6 +365,17 @@ impl Limits {
 }
 
 impl Group {
+    /// The group as it applies on `weekday`, with no day rules left.
+    pub fn on(&self, weekday: Weekday) -> Group {
+        let mut group = self.clone();
+        if let Some(rule) = self.by_days.iter().find(|r| r.days.contains(&weekday)) {
+            group.daily_minutes = rule.daily_minutes;
+            group.sessions = rule.sessions;
+        }
+        group.by_days.clear();
+        group
+    }
+
     /// Whether a program file name, or a site, belongs to this group. A
     /// site in the group also covers its subdomains.
     pub fn matches(&self, exe: &str) -> bool {
@@ -856,7 +910,46 @@ mod tests {
             warn_minutes: vec![15, 5],
             grace_minutes,
             sessions: None,
+            by_days: Vec::new(),
         }
+    }
+
+    #[test]
+    fn day_rules_replace_the_limit_on_their_days() {
+        use chrono::Weekday::{Fri, Sat, Sun};
+        let mut games = group("Games", 60, 10);
+        games.by_days = vec![DayRule {
+            days: vec![Sat, Sun],
+            daily_minutes: 120,
+            sessions: Some(Sessions {
+                per_day: 2,
+                minutes: 60,
+                break_minutes: 60,
+            }),
+        }];
+        let l = limits(vec![games]);
+        l.validate().unwrap();
+        // 2026-12-12 is a Saturday, 2026-12-14 a Monday.
+        let saturday = l.on(NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
+        assert_eq!(saturday.groups[0].daily_minutes, 120);
+        assert_eq!(saturday.groups[0].sessions.map(|s| s.per_day), Some(2));
+        assert_eq!(saturday.groups[0].grace_minutes, 10);
+        let monday = l.on(NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+        assert_eq!(monday.groups[0].daily_minutes, 60);
+        assert_eq!(monday.groups[0].sessions, None);
+        assert!(monday.groups[0].by_days.is_empty());
+
+        // A day in two rules, or a rule with no day, is refused.
+        let mut twice = l.clone();
+        twice.groups[0].by_days.push(DayRule {
+            days: vec![Fri, Sun],
+            daily_minutes: 90,
+            sessions: None,
+        });
+        assert!(matches!(twice.validate(), Err(ConfigError::BadDayRules(_))));
+        let mut empty = l.clone();
+        empty.groups[0].by_days[0].days.clear();
+        assert!(matches!(empty.validate(), Err(ConfigError::BadDayRules(_))));
     }
 
     fn limits(groups: Vec<Group>) -> Limits {

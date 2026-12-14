@@ -303,10 +303,11 @@ impl<P: Platform> Agent<P> {
         }
         self.collect_sync(unix);
 
-        let limits = self.limits();
-        if self.state.roll_to(limits.day_of(now)) {
+        if self.state.roll_to(self.limits().day_of(now)) {
             self.save(unix);
         }
+        // The rules for the day being counted, with its day rules applied.
+        let limits = self.limits();
         // Only the night windows meant for this device, moved by any
         // "later tonight".
         let delays = self.state.delays(limits.day_starts);
@@ -455,10 +456,11 @@ impl<P: Platform> Agent<P> {
         self.offer(&text, unix, "a file");
     }
 
+    /// The limits for the day being counted, with its day rules applied.
     fn limits(&self) -> Limits {
         self.store
             .config()
-            .map(|c| c.limits.clone())
+            .map(|c| c.limits.on(self.state.ledger.day))
             .unwrap_or_default()
     }
 

@@ -236,6 +236,11 @@ button.link.danger { color: var(--warn); }
 .track .bar { height: 100%; background: var(--bar); border-radius: 999px; }
 .track .bar.over { background: var(--warn); }
 .track.thin { height: 6px; }
+.recap { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+.recap li { margin: 0.15rem 0; }
+.session { margin: 0.2rem 0 0.8rem 1rem; padding-left: 0.6rem; border-left: 2px solid var(--line, #ddd); }
+.session p { margin: 0.2rem 0; }
+.session .meter { margin: 0.2rem 0; }
 ul.programs { list-style: none; margin: 0 0 0.5rem; padding: 0; }
 ul.programs li { margin: 0.6rem 0; }
 /* Websites, phone apps and computer programs: an icon and a bar color each. */

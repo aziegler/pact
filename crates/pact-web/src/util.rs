@@ -101,6 +101,7 @@ fn label(key: &str) -> String {
         "per_day" => "per day",
         "minutes" => "minutes each",
         "break_minutes" => "break (min)",
+        "by_days" => "limits on some days",
         "day_starts" => "day starts",
         "idle_minutes" => "idle after (min)",
         "others" => "Other programs",

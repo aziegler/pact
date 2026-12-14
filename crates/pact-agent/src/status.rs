@@ -83,7 +83,9 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
         state.unsent_days.len()
     ));
     line(format!("usage on {}:", state.ledger.day));
-    let groups = config.map(|c| c.limits.budgets()).unwrap_or_default();
+    let groups = config
+        .map(|c| c.limits.on(state.ledger.day).budgets())
+        .unwrap_or_default();
     for group in &groups {
         let used = state.ledger.used(&group.name);
         let others = used - state.ledger.own(&group.name);

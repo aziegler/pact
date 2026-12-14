@@ -475,3 +475,29 @@ fn programs_in_no_group_share_one_budget_and_the_one_in_front_closes() {
     run.seconds(1);
     assert_eq!(run.fake().terminated, ["editor", "browser"]);
 }
+
+#[test]
+fn a_day_rule_sets_the_limit_on_its_days() {
+    // 10 minutes on weekdays, 3 on Saturdays. 2026-12-12 is a Saturday.
+    let mut config = games(10, 0);
+    config["limits"]["groups"][0]["by_days"] = json!([{"days": ["Sat"], "daily_minutes": 3}]);
+    let key = generate_key().unwrap();
+    let signed_config = signed(&key, rules(config), 1);
+    let mut run = Run::new("day-rule", &key, Some(signed_config), at(12, 14, 0));
+    run.fake().showing("game");
+    run.minutes(3);
+    assert_eq!(run.fake().terminated, ["game"]);
+
+    // On a Monday, the usual 10 minutes.
+    let signed_config = signed(&key, rules(config_for_monday()), 1);
+    let mut run = Run::new("day-rule-monday", &key, Some(signed_config), at(14, 14, 0));
+    run.fake().showing("game");
+    run.minutes(3);
+    assert!(run.fake().terminated.is_empty());
+}
+
+fn config_for_monday() -> serde_json::Value {
+    let mut config = games(10, 0);
+    config["limits"]["groups"][0]["by_days"] = json!([{"days": ["Sat"], "daily_minutes": 3}]);
+    config
+}

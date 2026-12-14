@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use dioxus::prelude::*;
 
 use super::device_picker::{DevicePicker, chosen};
@@ -66,10 +66,23 @@ pub fn History() -> Element {
             .entry(row.day.clone())
             .or_default() += row.seconds;
     }
-    let mut groups: Vec<(String, Option<u32>)> = limits
+    // Each group's limit per day, as its day rules give it.
+    let mut groups: Vec<(String, Option<Vec<u64>>)> = limits
         .budgets()
         .iter()
-        .map(|g| (g.name.clone(), Some(g.daily_minutes)))
+        .map(|g| {
+            let per_day = days
+                .iter()
+                .map(|day| {
+                    let g = g.on(day.weekday());
+                    let minutes = g
+                        .sessions
+                        .map_or(g.daily_minutes, |s| s.per_day * s.minutes);
+                    u64::from(minutes) * 60
+                })
+                .collect();
+            (g.name.clone(), Some(per_day))
+        })
         .collect();
     for name in per_group.keys() {
         if !groups.iter().any(|(g, _)| g == name) {
@@ -111,16 +124,18 @@ pub fn History() -> Element {
 }
 
 #[component]
-fn GroupChart(name: String, limit: Option<u32>, values: Vec<(NaiveDate, u64)>) -> Element {
+fn GroupChart(name: String, limit: Option<Vec<u64>>, values: Vec<(NaiveDate, u64)>) -> Element {
     const WIDTH: f64 = 640.0;
     const HEIGHT: f64 = 150.0;
     const LEFT: f64 = 8.0;
     const BOTTOM: f64 = 22.0;
     const TOP: f64 = 16.0;
 
-    let limit_seconds = limit.map(|m| u64::from(m) * 60);
+    let limit_of = |index: usize| limit.as_ref().and_then(|l| l.get(index).copied());
+    let lowest = limit.as_ref().and_then(|l| l.iter().min().copied());
+    let highest = limit.as_ref().and_then(|l| l.iter().max().copied());
     let peak = values.iter().map(|(_, s)| *s).max().unwrap_or(0);
-    let scale_max = peak.max(limit_seconds.unwrap_or(0)).max(600) as f64 * 1.1;
+    let scale_max = peak.max(highest.unwrap_or(0)).max(600) as f64 * 1.1;
     let plot_height = HEIGHT - BOTTOM - TOP;
     let slot = (WIDTH - LEFT * 2.0) / values.len().max(1) as f64;
     let y = move |seconds: u64| TOP + plot_height - seconds as f64 / scale_max * plot_height;
@@ -136,7 +151,11 @@ fn GroupChart(name: String, limit: Option<u32>, values: Vec<(NaiveDate, u64)>) -
                 h2 { "{name}" }
                 span { class: "muted",
                     if total == 0 { "not used" } else { "average {duration(average)} on days used" }
-                    if let Some(limit) = limit_seconds { ", limit {duration(limit)}" }
+                    match (lowest, highest) {
+                        (Some(low), Some(high)) if low == high => rsx! { ", limit {duration(low)}" },
+                        (Some(low), Some(high)) => rsx! { ", limit {duration(low)} to {duration(high)} depending on the day" },
+                        _ => rsx! {},
+                    }
                 }
             }
             svg {
@@ -147,7 +166,7 @@ fn GroupChart(name: String, limit: Option<u32>, values: Vec<(NaiveDate, u64)>) -
                     {
                         let x = LEFT + index as f64 * slot + slot * 0.15;
                         let top = y(*seconds);
-                        let over = limit_seconds.is_some_and(|l| *seconds > l);
+                        let over = limit_of(index).is_some_and(|l| *seconds > l);
                         let class = if over { "bar over" } else { "bar" };
                         let label = format!("{}: {}", day.format("%a %-d %b"), duration(*seconds));
                         rsx! {
@@ -163,11 +182,15 @@ fn GroupChart(name: String, limit: Option<u32>, values: Vec<(NaiveDate, u64)>) -
                         }
                     }
                 }
-                if let Some(limit) = limit_seconds {
-                    line {
-                        class: "limit",
-                        x1: "{LEFT}", x2: "{WIDTH - LEFT}",
-                        y1: "{y(limit)}", y2: "{y(limit)}",
+                // The limit, as a line across each day's slot.
+                for index in 0..values.len() {
+                    if let Some(limit) = limit_of(index) {
+                        line {
+                            class: "limit",
+                            x1: "{LEFT + index as f64 * slot}",
+                            x2: "{LEFT + (index + 1) as f64 * slot}",
+                            y1: "{y(limit)}", y2: "{y(limit)}",
+                        }
                     }
                 }
                 line {

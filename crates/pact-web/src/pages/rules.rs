@@ -4,8 +4,8 @@
 use chrono::{NaiveTime, Weekday};
 use dioxus::prelude::*;
 use pact_core::{
-    Counting, Group, Limits, NightWindow, OTHERS_GROUP, Others, Rules as RuleSet, Schedule,
-    Sessions,
+    Counting, DayRule, Group, Limits, NightWindow, OTHERS_GROUP, Others, Rules as RuleSet,
+    Schedule, Sessions,
 };
 
 use crate::api::{self, Allowance, ConfigVersion, Created, Device, Saved};
@@ -213,9 +213,19 @@ fn Editor(
 
 #[component]
 fn NightSection(schedule: Schedule, devices: Vec<String>, draft: Signal<RuleSet>) -> Element {
+    let open = use_signal(|| false);
+    let recap: Vec<String> = schedule.windows.iter().map(window_recap).collect();
+    if !open() {
+        return rsx! {
+            section { class: "card",
+                SectionHead { title: "Night mode", open }
+                Recap { lines: recap, empty: "No night windows." }
+            }
+        };
+    }
     rsx! {
         section { class: "card",
-            h2 { "Night mode" }
+            SectionHead { title: "Night mode", open }
             p { class: "muted", "Devices lock during these hours. A window can run past midnight." }
             for (index, window) in schedule.windows.iter().cloned().enumerate() {
                 WindowRow { key: "{index}", index, window, devices: devices.clone(), draft }
@@ -329,9 +339,25 @@ fn WindowRow(
 
 #[component]
 fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
+    let open = use_signal(|| false);
+    let mut recap: Vec<String> = limits.groups.iter().map(group_recap).collect();
+    if let Some(others) = &limits.others {
+        recap.push(format!(
+            "{OTHERS_GROUP}: {} a day",
+            minutes_text(others.daily_minutes)
+        ));
+    }
+    if !open() {
+        return rsx! {
+            section { class: "card",
+                SectionHead { title: "Daily budgets", open }
+                Recap { lines: recap, empty: "No groups." }
+            }
+        };
+    }
     rsx! {
         section { class: "card",
-            h2 { "Daily budgets" }
+            SectionHead { title: "Daily budgets", open }
             p { class: "muted", "Apps in a group share one daily allowance. Program names are as Task Manager's Details tab shows them." }
             div { class: "fields",
                 label { "New day starts at"
@@ -362,6 +388,7 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                         warn_minutes: vec![15, 5],
                         grace_minutes: 0,
                         sessions: None,
+                        by_days: Vec::new(),
                     });
                 },
                 "Add a group"
@@ -369,6 +396,118 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
             OthersCard { others: limits.others.clone(), draft }
         }
     }
+}
+
+/// A section's title, with the button that shows or hides its details.
+#[component]
+fn SectionHead(title: &'static str, open: Signal<bool>) -> Element {
+    rsx! {
+        div { class: "title-row",
+            h2 { "{title}" }
+            button {
+                class: "link",
+                "aria-expanded": "{open()}",
+                onclick: move |_| open.toggle(),
+                if open() { "Hide details" } else { "Show details" }
+            }
+        }
+    }
+}
+
+#[component]
+fn Recap(lines: Vec<String>, empty: &'static str) -> Element {
+    rsx! {
+        if lines.is_empty() {
+            p { class: "muted", "{empty}" }
+        } else {
+            ul { class: "recap",
+                for line in lines {
+                    li { "{line}" }
+                }
+            }
+        }
+    }
+}
+
+/// "Mon–Fri", "Sat, Sun" or "every day".
+fn days_text(days: &[Weekday]) -> String {
+    let mut numbers: Vec<u32> = days.iter().map(|d| d.num_days_from_monday()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.len() == 7 {
+        return "every day".to_owned();
+    }
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < numbers.len() {
+        let mut j = i;
+        while j + 1 < numbers.len() && numbers[j + 1] == numbers[j] + 1 {
+            j += 1;
+        }
+        let name = |n: u32| WEEK[n as usize].to_string();
+        match j - i {
+            0 => parts.push(name(numbers[i])),
+            1 => {
+                parts.push(name(numbers[i]));
+                parts.push(name(numbers[j]));
+            }
+            _ => parts.push(format!("{}–{}", name(numbers[i]), name(numbers[j]))),
+        }
+        i = j + 1;
+    }
+    parts.join(", ")
+}
+
+fn minutes_text(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m:02}"),
+    }
+}
+
+fn limit_text(daily_minutes: u32, sessions: Option<Sessions>) -> String {
+    match sessions {
+        Some(s) => format!(
+            "{} × {}, {} breaks",
+            s.per_day,
+            minutes_text(s.minutes),
+            minutes_text(s.break_minutes)
+        ),
+        None if daily_minutes == 0 => "blocked".to_owned(),
+        None => format!("{} a day", minutes_text(daily_minutes)),
+    }
+}
+
+/// "Games: 1 h a day; Sat, Sun: 2 h a day".
+fn group_recap(group: &Group) -> String {
+    let mut text = format!(
+        "{}: {}",
+        group.name,
+        limit_text(group.daily_minutes, group.sessions)
+    );
+    for rule in &group.by_days {
+        text.push_str(&format!(
+            "; {}: {}",
+            days_text(&rule.days),
+            limit_text(rule.daily_minutes, rule.sessions)
+        ));
+    }
+    text
+}
+
+/// "Mon–Fri, 22:30 to 07:00, on GamingGael".
+fn window_recap(window: &NightWindow) -> String {
+    let mut text = format!(
+        "{}, {} to {}",
+        days_text(&window.days),
+        window.start.format("%H:%M"),
+        window.end.format("%H:%M")
+    );
+    if !window.devices.is_empty() {
+        text.push_str(&format!(", on {}", window.devices.join(", ")));
+    }
+    text
 }
 
 /// One budget for every program in no group.
@@ -582,7 +721,139 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                     }
                 }
             }
+            DayRules { index, group: group.clone(), draft }
             button { class: "link danger", onclick: move |_| confirming.set(true), "Remove this group" }
+        }
+    }
+}
+
+/// A group's other limits on some days of the week, such as more time on
+/// weekends.
+#[component]
+fn DayRules(index: usize, group: Group, draft: Signal<RuleSet>) -> Element {
+    let used: Vec<Weekday> = group.by_days.iter().flat_map(|r| r.days.clone()).collect();
+    let free: Vec<Weekday> = WEEK.into_iter().filter(|d| !used.contains(d)).collect();
+    let usual = if group.sessions.is_some() {
+        "its sessions"
+    } else {
+        "its minutes a day"
+    };
+    rsx! {
+        div { class: "day-rules",
+            h4 { "Other limits on some days" }
+            if group.by_days.is_empty() {
+                p { class: "muted small", "Every day uses the limit above." }
+            } else {
+                p { class: "muted small", "Days not ticked below use the limit above ({usual})." }
+            }
+            for (rule_index, rule) in group.by_days.iter().cloned().enumerate() {
+                DayRuleRow { key: "{rule_index}", index, rule_index, rule, used: used.clone(), draft }
+            }
+            if !free.is_empty() {
+                button {
+                    class: "link",
+                    onclick: move |_| {
+                        let mut rules = draft.write();
+                        let g = &mut rules.limits.groups[index];
+                        // The weekend if it's free, else every day left.
+                        let weekend: Vec<Weekday> =
+                            [Weekday::Sat, Weekday::Sun].into_iter().filter(|d| free.contains(d)).collect();
+                        let days = if weekend.is_empty() { free.clone() } else { weekend };
+                        g.by_days.push(DayRule { days, daily_minutes: g.daily_minutes, sessions: g.sessions });
+                    },
+                    "Add a different limit for some days"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DayRuleRow(
+    index: usize,
+    rule_index: usize,
+    rule: DayRule,
+    used: Vec<Weekday>,
+    draft: Signal<RuleSet>,
+) -> Element {
+    let mut edit = move |change: &dyn Fn(&mut DayRule)| {
+        change(&mut draft.write().limits.groups[index].by_days[rule_index]);
+    };
+    rsx! {
+        div { class: "window",
+            div { class: "days",
+                for day in WEEK {
+                    label { class: "day",
+                        input {
+                            r#type: "checkbox",
+                            checked: rule.days.contains(&day),
+                            // A day already in another of the group's rules.
+                            disabled: !rule.days.contains(&day) && used.contains(&day),
+                            onchange: move |e| {
+                                let checked = e.checked();
+                                edit(&|r| {
+                                    r.days.retain(|d| *d != day);
+                                    if checked {
+                                        r.days.push(day);
+                                        r.days.sort_by_key(|d| d.num_days_from_monday());
+                                    }
+                                });
+                            },
+                        }
+                        "{day}"
+                    }
+                }
+            }
+            div { class: "fields",
+                label { "Limit"
+                    select {
+                        value: if rule.sessions.is_some() { "sessions" } else { "daily" },
+                        onchange: move |e| {
+                            let sessions = e.value() == "sessions";
+                            edit(&|r| {
+                                r.sessions = sessions.then(|| Sessions {
+                                    per_day: 3,
+                                    minutes: (r.daily_minutes / 3).clamp(1, 24 * 60),
+                                    break_minutes: 60,
+                                });
+                            });
+                        },
+                        option { value: "daily", "Minutes a day" }
+                        option { value: "sessions", "Sessions with breaks" }
+                    }
+                }
+                if let Some(sessions) = rule.sessions {
+                    label { "Sessions a day"
+                        NumberField {
+                            value: sessions.per_day,
+                            on_change: move |n| edit(&|r| if let Some(s) = r.sessions.as_mut() { s.per_day = n }),
+                        }
+                    }
+                    label { "Minutes each"
+                        NumberField {
+                            value: sessions.minutes,
+                            on_change: move |n| edit(&|r| if let Some(s) = r.sessions.as_mut() { s.minutes = n }),
+                        }
+                    }
+                    label { "Break after each (minutes)"
+                        NumberField {
+                            value: sessions.break_minutes,
+                            on_change: move |n| edit(&|r| if let Some(s) = r.sessions.as_mut() { s.break_minutes = n }),
+                        }
+                    }
+                } else {
+                    label { "Minutes a day"
+                        NumberField { value: rule.daily_minutes, on_change: move |n| edit(&|r| r.daily_minutes = n) }
+                    }
+                }
+            }
+            button {
+                class: "link danger",
+                onclick: move |_| {
+                    draft.write().limits.groups[index].by_days.remove(rule_index);
+                },
+                "Remove these days"
+            }
         }
     }
 }
@@ -757,5 +1028,21 @@ fn VersionList(user: i64) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+
+    #[test]
+    fn days_read_as_ranges() {
+        assert_eq!(days_text(&WEEK), "every day");
+        assert_eq!(days_text(&[Mon, Tue, Wed, Thu, Fri]), "Mon–Fri");
+        assert_eq!(days_text(&[Sun, Sat]), "Sat, Sun");
+        assert_eq!(days_text(&[Mon, Wed, Thu, Fri, Sun]), "Mon, Wed–Fri, Sun");
+        assert_eq!(minutes_text(90), "1 h 30");
+        assert_eq!(limit_text(0, None), "blocked");
     }
 }

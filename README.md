@@ -180,6 +180,13 @@ device token), today's usage and unsent reports (`state.json`), and the log
 | `warn_minutes` | Warnings before the allowance runs out | `[15, 5]` |
 | `grace_minutes` | Extra minutes after the limit before closing, such as to finish a match | `0` |
 | `sessions` | Use in sessions with forced breaks instead of `daily_minutes` (see below) | none |
+| `by_days` | Other limits on some days of the week, such as more on weekends (see below) | none |
+
+`by_days` is a list like `[{"days": ["Sat", "Sun"], "daily_minutes": 120}]`.
+On those days, its `daily_minutes` (and `sessions`, if given) replace the
+group's; other days use the group's own. A day can be in only one of a
+group's rules. The day is the budget day, so a Saturday runs until
+`day_starts` on Sunday morning.
 
 `sessions` is `{"per_day": 3, "minutes": 30, "break_minutes": 60}`: three
 sessions of 30 minutes, each followed by the group's `grace_minutes` to finish,
@@ -319,7 +326,7 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 |---|---|
 | (top) | With more than one person, a row of names chooses whose rules and usage the pages show |
 | Today | Minutes per group against its limit (with a Device menu, as on History, to see one device; the choice carries over between the two pages), with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
-| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group (on Today too, each with an icon and color for a website, phone app or computer program), each with "Add to a group…" (saved by an approver, sent as a request by a member for their own rules) |
+| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group (on Today too, each with an icon and color for a website, phone app or computer program), each with "Add to a group…", on Today and in History (saved by an approver, sent as a request by a member for their own rules) |
 | Rules | That person's night windows, budget groups and the budget for programs in no group. Removing a group asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
 | Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
 | Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |

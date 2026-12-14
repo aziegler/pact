@@ -20,7 +20,7 @@ const CLOCK_TOLERANCE: i64 = 5 * 60;
 #[component]
 pub fn Overview() -> Element {
     let user = use_viewing().id();
-    let config = use_resource(move || async move {
+    let mut config_resource = use_resource(move || async move {
         let config = api::config_of(user).await?;
         let owned: BTreeSet<String> = api::get::<Vec<Device>>("/api/devices")
             .await?
@@ -30,7 +30,7 @@ pub fn Overview() -> Element {
             .collect();
         Ok::<_, api::ApiError>((config, owned))
     });
-    match &*config.read() {
+    match &*config_resource.read() {
         None => rsx! { p { class: "loading", "Loading…" } },
         Some(Err(error)) => rsx! { Failure { error: error.clone() } },
         Some(Ok((config, owned))) => {
@@ -40,7 +40,11 @@ pub fn Overview() -> Element {
                     TodayCard { config: config.clone(), owned: owned.clone() }
                     DevicesCard { user, current: config.as_ref().map(|c| c.version) }
                 }
-                ProgramsToday { config: config.clone(), owned: owned.clone() }
+                ProgramsToday {
+                    config: config.clone(),
+                    owned: owned.clone(),
+                    on_changed: move |_| config_resource.restart(),
+                }
                 EventsCard { user }
             }
         }
@@ -60,6 +64,8 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
         .map(|c| c.rules.limits.clone())
         .unwrap_or_default();
     let today = budget_today(&limits);
+    // Today's limits, with the day rules for today applied.
+    let limits = limits.on(today);
     let mut data = use_resource(move || async move {
         let range = format!("from={today}&to={today}&user={user}");
         let usage = api::get::<Vec<UsageRow>>(&format!("/api/usage?{range}")).await?;
@@ -134,8 +140,8 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
                     limit: limit.map(|l| (l as i32 + extra.get(&name).copied().unwrap_or(0)).max(0) as u32),
                     extra: extra.get(&name).copied().unwrap_or(0),
                 }
-                if let Some(text) = session_text(&limits, &sessions, &name, extra.get(&name).copied().unwrap_or(0)) {
-                    p { class: "muted small session", "{text}" }
+                if let Some(info) = session_info(&limits, &sessions, &name, extra.get(&name).copied().unwrap_or(0)) {
+                    SessionRows { completed: info.completed, current: info.current, next: info.next }
                 }
                 if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
                     MoreTime {
@@ -319,59 +325,118 @@ fn totals(rows: &[UsageRow]) -> BTreeMap<String, u64> {
 /// For a group used in sessions: which session it's in, or until when it's
 /// on a break. Sessions count every device of the person. `net_extra` is
 /// the day's more time minus less time, in minutes.
-fn session_text(
+/// Where a group in sessions stands: sessions completed, then the current
+/// session's minutes, or what comes next.
+struct SessionInfo {
+    completed: String,
+    /// Minutes used in the current session, and its length when known.
+    current: Option<(u64, Option<u32>, &'static str)>,
+    next: Option<String>,
+}
+
+fn session_info(
     limits: &Limits,
     view: &SessionsView,
     group: &str,
     net_extra: i32,
-) -> Option<String> {
+) -> Option<SessionInfo> {
     let rule = limits.groups.iter().find(|g| g.name == group)?.sessions?;
     let session = view.groups.get(group).copied().unwrap_or_default();
     let per_day = rule.per_day;
+    let running = session.begun() > 0 && session.ended.is_none();
+    // A regular session running isn't completed yet.
+    let completed = if running && !session.extra_only {
+        session.number.saturating_sub(1)
+    } else {
+        session.number
+    };
     let plural = if per_day == 1 { "session" } else { "sessions" };
+    let completed = format!("{completed} of {per_day} {plural} completed");
     // More time given since the last session ended, to use now.
     let given = i64::from(net_extra) * 60;
     let pending = given - i64::try_from(session.extra_base).unwrap_or(0)
         + i64::try_from(session.less_base).unwrap_or(0);
-    Some(match session.ended {
-        _ if session.begun() == 0 => format!(
-            "{per_day} {plural} of {} min today, with {} min breaks. None started yet.",
-            rule.minutes, rule.break_minutes
+    let hhmm = |t: i64| {
+        crate::util::local(t)
+            .map(|t| t.format("%H:%M").to_string())
+            .unwrap_or_default()
+    };
+    let (current, next) = match session.ended {
+        _ if session.begun() == 0 => (
+            None,
+            Some(format!(
+                "{} min each, with {} min breaks. None started yet.",
+                rule.minutes, rule.break_minutes
+            )),
         ),
-        None if session.extra_only => format!(
-            "Extra session for more time given: {} min used.",
-            session.used / 60
+        None if session.extra_only => (Some((session.used, None, "Extra session")), None),
+        None => (
+            Some((session.used, Some(rule.minutes), "Current session")),
+            None,
         ),
-        None => format!(
-            "Session {} of {per_day}: {} of {} min used.",
-            session.number,
-            session.used / 60,
-            rule.minutes
-        ),
-        Some(_) if pending >= 60 => format!(
-            "{} min of more time to use now, as an extra session.",
-            pending / 60
+        Some(_) if pending >= 60 => (
+            None,
+            Some(format!(
+                "{} min of more time to use now, as an extra session.",
+                pending / 60
+            )),
         ),
         Some(ended) => {
             let until = ended + i64::from(rule.break_minutes) * 60;
-            if session.number >= per_day {
-                format!("All {per_day} {plural} used today.")
+            let text = if session.number >= per_day {
+                "No sessions left today.".to_owned()
             } else if until > view.now {
-                format!(
-                    "Session {} of {per_day} done. Break until {}.",
-                    session.number,
-                    crate::util::local(until)
-                        .map(|t| t.format("%H:%M").to_string())
-                        .unwrap_or_default()
-                )
+                format!("Break until {}.", hhmm(until))
             } else {
-                format!(
-                    "Session {} of {per_day} done. The next one can start now.",
-                    session.number
-                )
+                "The next session can start now.".to_owned()
+            };
+            (None, Some(text))
+        }
+    };
+    Some(SessionInfo {
+        completed,
+        current,
+        next,
+    })
+}
+
+#[component]
+fn SessionRows(
+    completed: String,
+    current: Option<(u64, Option<u32>, &'static str)>,
+    next: Option<String>,
+) -> Element {
+    rsx! {
+        div { class: "session",
+            p { class: "small", "{completed}" }
+            if let Some((used, length, label)) = current {
+                div { class: "meter thin",
+                    div { class: "meter-label small",
+                        span { "{label}" }
+                        span {
+                            "{used / 60} min"
+                            if let Some(length) = length {
+                                span { class: "muted", " / {length} min" }
+                            } else {
+                                span { class: "muted", " used" }
+                            }
+                        }
+                    }
+                    if let Some(length) = length {
+                        div { class: "track thin",
+                            div {
+                                class: if used >= u64::from(length) * 60 { "bar over" } else { "bar" },
+                                width: "{(used as f64 / (f64::from(length.max(1)) * 60.0) * 100.0).min(100.0)}%",
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(next) = next {
+                p { class: "muted small", "{next}" }
             }
         }
-    })
+    }
 }
 
 /// Configured groups first, in their order, then anything else that was used.
@@ -441,8 +506,14 @@ fn Meter(name: String, seconds: u64, limit: Option<u32>, #[props(default)] extra
 }
 
 #[component]
-fn ProgramsToday(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
+fn ProgramsToday(
+    config: Option<ConfigView>,
+    owned: BTreeSet<String>,
+    on_changed: EventHandler<()>,
+) -> Element {
     let user = use_viewing().id();
+    let me = use_me();
+    let add_for = (me.is_approver() || me.id == user).then_some(user);
     let limits = config.map(|c| c.rules.limits).unwrap_or_default();
     let today = budget_today(&limits);
     let apps = use_resource(move || async move {
@@ -467,6 +538,8 @@ fn ProgramsToday(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element
                 rows,
                 limits: limits.clone(),
                 per_day: false,
+                add_for,
+                on_changed,
             }
             }
         }

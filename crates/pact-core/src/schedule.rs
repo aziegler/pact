@@ -134,6 +134,10 @@ pub enum ConfigError {
         "group {0:?}: sessions need 1 to 24 a day, of 1 to 1440 minutes, with a break of 1 to 1440 minutes"
     )]
     SessionsOutOfRange(String),
+    #[error(
+        "group {0:?}: each day can only be in one of its day rules, and each rule needs at least one day"
+    )]
+    BadDayRules(String),
     #[error("window {0} lists an empty or repeated device name")]
     BadDevices(usize),
 }
