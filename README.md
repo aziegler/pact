@@ -180,6 +180,7 @@ device token), today's usage and unsent reports (`state.json`), and the log
 | `warn_minutes` | Warnings before the allowance runs out | `[15, 5]` |
 | `grace_minutes` | Extra minutes after the limit before closing, such as to finish a match | `0` |
 | `sessions` | Use in sessions with forced breaks instead of `daily_minutes` (see below) | none |
+| `break_closes` | With sessions: other groups closed too during this group's breaks, by name; `"Other programs"` when that budget is on | none |
 | `by_days` | Other limits on some days of the week, such as more on weekends (see below) | none |
 
 `by_days` is a list like `[{"days": ["Sat", "Sun"], "daily_minutes": 120}]`.

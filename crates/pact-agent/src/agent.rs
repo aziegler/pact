@@ -575,9 +575,11 @@ impl<P: Platform> Agent<P> {
                 | Notice::LimitReached { group, .. }
                 | Notice::SessionWarning { group, .. }
                 | Notice::SessionOver { group, .. }
-                | Notice::BreakStarted { group, .. } => group,
+                | Notice::BreakStarted { group, .. } => Some(group),
+                // More time for this group wouldn't open it.
+                Notice::ClosedForBreak { .. } => None,
             };
-            self.tell(unix, &text, Some(group));
+            self.tell(unix, &text, group.map(String::as_str));
         }
         for name in &review.closed {
             // Other programs: whichever of them is in front is closed.
@@ -614,16 +616,26 @@ impl<P: Platform> Agent<P> {
                 .is_some_and(|last| at.saturating_duration_since(*last) < CLOSE_NOTICE_EVERY);
             if !quiet {
                 self.close_notices.insert(name.clone(), at);
+                let during_break = review.for_break.get(name);
                 self.tell(
                     unix,
-                    &if name == OTHERS_GROUP {
+                    &if let Some((during, until)) = during_break {
+                        format!(
+                            "{name}: closed during the {during} break, until {}.",
+                            crate::clock::local(*until, self.state.zone.as_ref()).format("%H:%M")
+                        )
+                    } else if name == OTHERS_GROUP {
                         format!(
                             "{name}: today's limit is used up, so the program in front was closed."
                         )
                     } else {
                         format!("{name}: today's limit is used up, so its apps were closed.")
                     },
-                    Some(name),
+                    if during_break.is_some() {
+                        None
+                    } else {
+                        Some(name)
+                    },
                 );
                 if !failed.is_empty() {
                     self.problem(unix, &format!("could not close: {}", failed.join(", ")));
@@ -1013,6 +1025,14 @@ fn notice_text(notice: &Notice, zone: Option<&crate::clock::Zone>) -> String {
         Notice::BreakStarted { group, until: None } => {
             format!("{group}: that was the last session today.")
         }
+        Notice::ClosedForBreak {
+            group,
+            during,
+            until,
+        } => format!(
+            "{group}: closed during the {during} break. It opens again at {}.",
+            crate::clock::local(*until, zone).format("%H:%M")
+        ),
     }
 }
 

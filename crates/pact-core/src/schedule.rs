@@ -138,6 +138,10 @@ pub enum ConfigError {
         "group {0:?}: each day can only be in one of its day rules, and each rule needs at least one day"
     )]
     BadDayRules(String),
+    #[error(
+        "group {0:?}: what closes during its breaks must be other groups, or Other programs when they have a budget"
+    )]
+    BadBreakCloses(String),
     #[error("window {0} lists an empty or repeated device name")]
     BadDevices(usize),
 }

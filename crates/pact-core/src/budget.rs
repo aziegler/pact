@@ -82,6 +82,10 @@ pub struct Group {
     /// none of them, the group's own limit applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_days: Vec<DayRule>,
+    /// Other groups closed too during this group's breaks between
+    /// sessions, by name; [`OTHERS_GROUP`] for programs in no group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub break_closes: Vec<String>,
 }
 
 /// A group's limit on some days of the week, in place of its usual one.
@@ -260,6 +264,16 @@ impl Limits {
             if let Some(&m) = group.warn_minutes.iter().find(|m| !(1..=120).contains(*m)) {
                 return Err(ConfigError::WarnOutOfRange(m));
             }
+            if group.break_closes.iter().any(|name| {
+                name == &group.name
+                    || if name == OTHERS_GROUP {
+                        self.others.is_none()
+                    } else {
+                        !self.groups.iter().any(|g| &g.name == name)
+                    }
+            }) {
+                return Err(ConfigError::BadBreakCloses(group.name.clone()));
+            }
             let mut seen = BTreeSet::new();
             for rule in &group.by_days {
                 if rule.days.is_empty()
@@ -337,6 +351,7 @@ impl Limits {
                 grace_minutes: others.grace_minutes,
                 sessions: None,
                 by_days: Vec::new(),
+                break_closes: Vec::new(),
             });
         }
         all
@@ -422,6 +437,12 @@ pub enum Notice {
         group: String,
         until: Option<i64>,
     },
+    /// `group` closes while `during` is on a break, until `until`.
+    ClosedForBreak {
+        group: String,
+        during: String,
+        until: i64,
+    },
 }
 
 /// One day's usage, and which notices that day has already given, so a
@@ -469,6 +490,9 @@ pub struct Review {
     pub notices: Vec<Notice>,
     /// Groups whose apps must be closed now, and on every later launch today.
     pub closed: Vec<String>,
+    /// Of those, the ones closed for another group's break: which group,
+    /// and until when.
+    pub for_break: BTreeMap<String, (String, i64)>,
 }
 
 impl Ledger {
@@ -678,7 +702,51 @@ impl Ledger {
                 minutes_left: u32::try_from(remaining.div_ceil(60)).unwrap_or(u32::MAX),
             });
         }
+        self.close_for_breaks(limits, active, now, &mut review);
         review
+    }
+
+    /// Closes the groups a group in sessions closes during its breaks.
+    fn close_for_breaks(
+        &mut self,
+        limits: &Limits,
+        active: &BTreeSet<String>,
+        now: i64,
+        review: &mut Review,
+    ) {
+        for group in &limits.groups {
+            if group.break_closes.is_empty() {
+                continue;
+            }
+            let Some(Some(until)) = self.break_until(limits, &group.name, now) else {
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            for name in &group.break_closes {
+                if review.for_break.contains_key(name) {
+                    continue;
+                }
+                if !review.closed.contains(name) {
+                    review.closed.push(name.clone());
+                }
+                review
+                    .for_break
+                    .insert(name.clone(), (group.name.clone(), until));
+                if active.contains(name)
+                    && self
+                        .announced
+                        .insert(format!("{name}\u{1f}break\u{1f}{until}"))
+                {
+                    review.notices.push(Notice::ClosedForBreak {
+                        group: name.clone(),
+                        during: group.name.clone(),
+                        until,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -911,6 +979,7 @@ mod tests {
             grace_minutes,
             sessions: None,
             by_days: Vec::new(),
+            break_closes: Vec::new(),
         }
     }
 
@@ -1472,6 +1541,73 @@ mod tests {
         assert!(!closed);
         assert_eq!(ledger.session("Games").number, 2);
         assert_eq!(ledger.session("Games").used, 10 * 60);
+    }
+
+    #[test]
+    fn a_break_closes_the_groups_it_lists_until_it_ends() {
+        let mut l = sessions_group();
+        let mut video = group("Video", 120, 0);
+        video.apps = vec!["video.exe".into()];
+        l.groups.push(video);
+        l.groups[0].break_closes = vec!["Video".into(), OTHERS_GROUP.into()];
+        // Other programs only with their budget on.
+        assert!(matches!(l.validate(), Err(ConfigError::BadBreakCloses(_))));
+        l.others = Some(Others {
+            daily_minutes: 600,
+            warn_minutes: vec![],
+            grace_minutes: 0,
+            allowed: vec![],
+        });
+        l.validate().unwrap();
+        let mut ledger = Ledger::new(day(10));
+
+        // Before any session, Video is open.
+        assert!(ledger.review(&l, &active(&["Video"]), 0).closed.is_empty());
+        // The first session, then its break.
+        play(&mut ledger, &l, 0, 45);
+        let until = ledger.break_until(&l, "Games", 45 * 60).unwrap().unwrap();
+        let review = ledger.review(&l, &active(&["Video"]), 50 * 60);
+        assert!(review.closed.contains(&"Video".to_owned()));
+        assert!(review.closed.contains(&OTHERS_GROUP.to_owned()));
+        assert_eq!(
+            review.for_break.get("Video"),
+            Some(&("Games".to_owned(), until))
+        );
+        assert_eq!(
+            review.notices,
+            vec![Notice::ClosedForBreak {
+                group: "Video".into(),
+                during: "Games".into(),
+                until
+            }]
+        );
+        // Said once per break.
+        assert!(
+            ledger
+                .review(&l, &active(&["Video"]), 51 * 60)
+                .notices
+                .is_empty()
+        );
+        // After the break, Video opens again.
+        assert!(
+            ledger
+                .review(&l, &active(&["Video"]), until)
+                .closed
+                .is_empty()
+        );
+
+        // Only other groups, or Other programs.
+        let mut bad = l.clone();
+        bad.groups[0].break_closes = vec!["Games".into()];
+        assert!(matches!(
+            bad.validate(),
+            Err(ConfigError::BadBreakCloses(_))
+        ));
+        bad.groups[0].break_closes = vec!["Nope".into()];
+        assert!(matches!(
+            bad.validate(),
+            Err(ConfigError::BadBreakCloses(_))
+        ));
     }
 
     #[test]

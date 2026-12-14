@@ -339,25 +339,9 @@ fn WindowRow(
 
 #[component]
 fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
-    let open = use_signal(|| false);
-    let mut recap: Vec<String> = limits.groups.iter().map(group_recap).collect();
-    if let Some(others) = &limits.others {
-        recap.push(format!(
-            "{OTHERS_GROUP}: {} a day",
-            minutes_text(others.daily_minutes)
-        ));
-    }
-    if !open() {
-        return rsx! {
-            section { class: "card",
-                SectionHead { title: "Daily budgets", open }
-                Recap { lines: recap, empty: "No groups." }
-            }
-        };
-    }
     rsx! {
         section { class: "card",
-            SectionHead { title: "Daily budgets", open }
+            h2 { "Daily budgets" }
             p { class: "muted", "Apps in a group share one daily allowance. Program names are as Task Manager's Details tab shows them." }
             div { class: "fields",
                 label { "New day starts at"
@@ -389,6 +373,7 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                         grace_minutes: 0,
                         sessions: None,
                         by_days: Vec::new(),
+                        break_closes: Vec::new(),
                     });
                 },
                 "Add a group"
@@ -486,6 +471,12 @@ fn group_recap(group: &Group) -> String {
         group.name,
         limit_text(group.daily_minutes, group.sessions)
     );
+    if !group.break_closes.is_empty() {
+        text.push_str(&format!(
+            "; breaks also close {}",
+            group.break_closes.join(", ")
+        ));
+    }
     for rule in &group.by_days {
         text.push_str(&format!(
             "; {}: {}",
@@ -525,12 +516,16 @@ fn OthersCard(others: Option<Others>, draft: Signal<RuleSet>) -> Element {
                     r#type: "checkbox",
                     checked: others.is_some(),
                     onchange: move |e| {
-                        draft.write().limits.others = e.checked().then(|| Others {
+                        let mut rules = draft.write();
+                        rules.limits.others = e.checked().then(|| Others {
                             daily_minutes: 120,
                             warn_minutes: vec![15, 5],
                             grace_minutes: 0,
                             allowed: vec![],
                         });
+                        if !e.checked() {
+                            rename_in_breaks(&mut rules.limits, OTHERS_GROUP, None);
+                        }
                     },
                 }
                 strong { "Limit programs that aren't in a group" }
@@ -577,14 +572,35 @@ fn OthersCard(others: Option<Others>, draft: Signal<RuleSet>) -> Element {
 #[component]
 fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<RuleSet>) -> Element {
     let mut confirming = use_signal(|| false);
+    // Collapsed to one line, except a new group still to fill in.
+    let mut open = use_signal(|| group.apps.is_empty());
     let name = group.name.clone();
     let after = if others_limited {
         format!("Its programs will count as {OTHERS_GROUP}.")
     } else {
         "Its programs will no longer be limited.".to_owned()
     };
+    let recap = group_recap(&group);
+    let summary = recap
+        .strip_prefix(&format!("{}: ", group.name))
+        .unwrap_or(&recap)
+        .to_owned();
+    if !open() {
+        return rsx! {
+            div { class: "group collapsed",
+                div { class: "title-row",
+                    p { strong { "{group.name}" } span { class: "muted", " · {summary}" } }
+                    button { class: "link", "aria-expanded": "false", onclick: move |_| open.set(true), "Show details" }
+                }
+            }
+        };
+    }
     rsx! {
         div { class: "group",
+            div { class: "title-row",
+                strong { "{group.name}" }
+                button { class: "link", "aria-expanded": "true", onclick: move |_| open.set(false), "Hide details" }
+            }
             if confirming() {
                 div { class: "modal-backdrop", onclick: move |_| confirming.set(false),
                     div {
@@ -599,7 +615,9 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                                 class: "primary danger",
                                 onclick: move |_| {
                                     confirming.set(false);
-                                    draft.write().limits.groups.remove(index);
+                                    let mut rules = draft.write();
+                                    let removed = rules.limits.groups.remove(index);
+                                    rename_in_breaks(&mut rules.limits, &removed.name, None);
                                 },
                                 "Remove"
                             }
@@ -612,7 +630,12 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                 label { "Name"
                     input {
                         value: "{group.name}",
-                        onchange: move |e| draft.write().limits.groups[index].name = e.value().trim().to_owned(),
+                        onchange: move |e| {
+                            let mut rules = draft.write();
+                            let new = e.value().trim().to_owned();
+                            let old = std::mem::replace(&mut rules.limits.groups[index].name, new.clone());
+                            rename_in_breaks(&mut rules.limits, &old, Some(&new));
+                        },
                     }
                 }
                 label { "Limit"
@@ -721,8 +744,87 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                     }
                 }
             }
+            BreakCloses { index, group: group.clone(), others_limited, draft }
             DayRules { index, group: group.clone(), draft }
             button { class: "link danger", onclick: move |_| confirming.set(true), "Remove this group" }
+        }
+    }
+}
+
+/// Follows a group renamed, or removed, in what other groups close during
+/// their breaks.
+fn rename_in_breaks(limits: &mut Limits, old: &str, new: Option<&str>) {
+    for group in &mut limits.groups {
+        group.break_closes.retain(|n| n != old || new.is_some());
+        for name in &mut group.break_closes {
+            if name == old
+                && let Some(new) = new
+            {
+                *name = new.to_owned();
+            }
+        }
+    }
+}
+
+/// What else closes during a group's breaks between sessions.
+#[component]
+fn BreakCloses(
+    index: usize,
+    group: Group,
+    others_limited: bool,
+    draft: Signal<RuleSet>,
+) -> Element {
+    let has_sessions =
+        group.sessions.is_some() || group.by_days.iter().any(|r| r.sessions.is_some());
+    if !has_sessions && group.break_closes.is_empty() {
+        return rsx! {};
+    }
+    let mut choices: Vec<String> = draft
+        .read()
+        .limits
+        .groups
+        .iter()
+        .filter(|g| g.name != group.name)
+        .map(|g| g.name.clone())
+        .collect();
+    if others_limited {
+        choices.push(OTHERS_GROUP.to_owned());
+    }
+    rsx! {
+        div { class: "break-closes",
+            h4 { "Also closed during its breaks" }
+            if choices.is_empty() {
+                p { class: "muted small", "No other groups yet." }
+            } else {
+                div { class: "days",
+                    for name in choices {
+                        {
+                            let ticked = group.break_closes.contains(&name);
+                            let choice = name.clone();
+                            rsx! {
+                                label { key: "{name}", class: "day",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: ticked,
+                                        onchange: move |e| {
+                                            let mut rules = draft.write();
+                                            let list = &mut rules.limits.groups[index].break_closes;
+                                            list.retain(|n| *n != choice);
+                                            if e.checked() {
+                                                list.push(choice.clone());
+                                            }
+                                        },
+                                    }
+                                    "{name}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !others_limited {
+                p { class: "muted small", "To close programs in no group as well, turn on the {OTHERS_GROUP} budget below." }
+            }
         }
     }
 }

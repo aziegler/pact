@@ -238,6 +238,7 @@ button.link.danger { color: var(--warn); }
 .track.thin { height: 6px; }
 .recap { margin: 0.3rem 0 0; padding-left: 1.2rem; }
 .recap li { margin: 0.15rem 0; }
+.group.collapsed p { margin: 0; }
 .session { margin: 0.2rem 0 0.8rem 1rem; padding-left: 0.6rem; border-left: 2px solid var(--line, #ddd); }
 .session p { margin: 0.2rem 0; }
 .session .meter { margin: 0.2rem 0; }

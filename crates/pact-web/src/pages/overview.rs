@@ -386,7 +386,16 @@ fn session_info(
             let text = if session.number >= per_day {
                 "No sessions left today.".to_owned()
             } else if until > view.now {
-                format!("Break until {}.", hhmm(until))
+                let also = &limits.groups.iter().find(|g| g.name == group)?.break_closes;
+                if also.is_empty() {
+                    format!("Break until {}.", hhmm(until))
+                } else {
+                    format!(
+                        "Break until {}. {} closed too.",
+                        hhmm(until),
+                        also.join(", ")
+                    )
+                }
             } else {
                 "The next session can start now.".to_owned()
             };
