@@ -135,7 +135,7 @@ from … to …".
 
 #### Automatic updates
 
-Windows (both installs) and Android update themselves. About a minute after
+Windows (both installs), Linux and Android update themselves. About a minute after
 starting, then every 5 minutes, they fetch `/downloads/release.signed.json`
 from the server: the list of the newest build's programs, with each file's
 size and SHA-256. A device takes a build only if:
@@ -152,15 +152,17 @@ build. Then:
   for `pact-setup update`.
 - **Windows, account only:** `pact-user.exe` renames itself aside, puts the
   new one in place, starts it and ends.
+- **Linux:** `pact-linux` replaces its own file in `~/.local/lib/pact` and
+  ends; systemd starts the new one within seconds.
 - **Android:** a notification says a new version is ready; tapping it, or
   Install update in the app, asks to confirm. Android also refuses an APK not
   signed with the app's key. The app needs "Install unknown apps" once
   (step 4 in the app).
 
 Untick **update automatically** for a device on the Devices page to hold it
-at its build, such as while trying one. Linux and programs built without
-the release key (local builds without `keys/release/pact.pub`) don't update
-themselves.
+at its build, such as while trying one. Programs built without the release
+key (local builds) don't update themselves, nor does a `pact-linux` run by
+hand rather than by its service.
 
 On the PC, `C:\ProgramData\Pact` holds the rules (`active.signed.json`), the
 server settings (`agent.json`, readable only by administrators: it holds the

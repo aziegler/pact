@@ -181,8 +181,14 @@ fn run() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
+    let installed = installed_service();
     let options = Options {
         echo: true,
+        update_files: if installed.is_some() {
+            vec![PROGRAM]
+        } else {
+            Vec::new()
+        },
         ..Options::default()
     };
     if let Err(error) = register_with_firefox() {
@@ -193,6 +199,18 @@ fn run() -> Result<(), String> {
     let mut agent = Agent::start(linux, paths, key, options);
     loop {
         agent.tick();
+        if let Some(program) = &installed
+            && let Some(update) = agent.take_update()
+        {
+            match replace_program(&update.file(PROGRAM), program) {
+                Ok(()) => {
+                    agent.stop(&format!("updating to build {}", update.release.build), true);
+                    // systemd starts the new program within seconds.
+                    return Ok(());
+                }
+                Err(error) => agent.update_failed(&error),
+            }
+        }
         let received = signal.load(Ordering::Relaxed);
         if received != 0 {
             let (reason, expected) = match received as i32 {
@@ -205,6 +223,30 @@ fn run() -> Result<(), String> {
         }
         std::thread::sleep(TICK);
     }
+}
+
+/// The program's name in a release, and where it's installed.
+const PROGRAM: &str = "pact-linux";
+
+/// This program's file, when it's the installed one started by systemd, which
+/// starts it again after an update. A copy run by hand doesn't update itself.
+fn installed_service() -> Option<PathBuf> {
+    std::env::var_os("INVOCATION_ID")?;
+    let program = home().ok()?.join(".local/lib/pact").join(PROGRAM);
+    let same =
+        fs::canonicalize(std::env::current_exe().ok()?).ok()? == fs::canonicalize(&program).ok()?;
+    same.then_some(program)
+}
+
+/// Puts `new` in place of `program`, through a temporary file: `program` may
+/// be running, and is never left half written.
+fn replace_program(new: &Path, program: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = program.with_extension("new");
+    fs::copy(new, &temporary)
+        .and_then(|_| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)))
+        .and_then(|()| fs::rename(&temporary, program))
+        .map_err(|e| format!("{}: {e}", program.display()))
 }
 
 /// Left by `install` just before it restarts the service.
@@ -313,12 +355,9 @@ fn install() -> Result<(), String> {
     let home = home()?;
     let program_dir = home.join(".local/lib/pact");
     fs::create_dir_all(&program_dir).map_err(|e| e.to_string())?;
-    let program = program_dir.join("pact-linux");
+    let program = program_dir.join(PROGRAM);
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    // Through a temporary file: the running service may be using the old one.
-    let temporary = program.with_extension("new");
-    fs::copy(&current, &temporary).map_err(|e| format!("copying the program: {e}"))?;
-    fs::rename(&temporary, &program).map_err(|e| e.to_string())?;
+    replace_program(&current, &program)?;
 
     // A user service doesn't see the desktop's variables unless told.
     let mut environment = String::new();
