@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS program_names (
     label TEXT NOT NULL
 );
 
+-- Websites people sorted into groups themselves. Only they can read it.
+CREATE TABLE IF NOT EXISTS own_sites (
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    site    TEXT NOT NULL,
+    grp     TEXT NOT NULL,
+    PRIMARY KEY (user_id, site)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     name  TEXT PRIMARY KEY,
     value TEXT NOT NULL

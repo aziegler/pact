@@ -38,6 +38,15 @@ pub fn running() -> Vec<Process> {
     found
 }
 
+/// Ends every copy of a program of Pact's, so its file can be replaced.
+pub fn end_all(exe: &str) {
+    for process in running() {
+        if process.exe.eq_ignore_ascii_case(exe) {
+            terminate(process.pid);
+        }
+    }
+}
+
 /// Closes a program. Without administrator rights, only the user's own.
 pub fn terminate(pid: u32) -> bool {
     // SAFETY: the handle is checked, used once and closed.

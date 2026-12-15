@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pact_agent::browser::{self, Closer};
 use pact_agent::{Link, Platform, Process, Sample};
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
@@ -32,13 +33,18 @@ pub struct Linux {
     uid: u32,
     /// Programs playing sound, and when that was asked.
     playing: Option<(Instant, Vec<String>)>,
+    /// Where the Firefox extension's reports are.
+    dir: PathBuf,
+    /// What was in front and playing at the last look.
+    last: Vec<Sample>,
+    closer: Closer,
 }
 
 /// How often to ask the sound server which programs play sound.
 const PLAYING_EVERY: Duration = Duration::from_secs(5);
 
 impl Linux {
-    pub fn new(lock_command: Option<Vec<String>>) -> Self {
+    pub fn new(lock_command: Option<Vec<String>>, dir: PathBuf) -> Self {
         Linux {
             x: None,
             last_attempt: None,
@@ -49,6 +55,9 @@ impl Linux {
             // SAFETY: getuid has no preconditions and can't fail.
             uid: unsafe { libc::getuid() },
             playing: None,
+            closer: Closer::new(&dir),
+            dir,
+            last: Vec::new(),
         }
     }
 
@@ -109,7 +118,9 @@ impl Platform for Linux {
         match x.sample() {
             Ok(mut sample) => {
                 sample.playing = self.playing();
-                vec![sample]
+                browser::name_sites(&mut sample, &self.dir);
+                self.last = vec![sample];
+                self.last.clone()
             }
             Err(error) => {
                 self.x = None;
@@ -136,7 +147,14 @@ impl Platform for Linux {
                     exe: exe_name(pid)?,
                 })
             })
+            .chain(browser::open_sites(&self.last))
             .collect()
+    }
+
+    fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+        self.closer
+            .close(process, page)
+            .unwrap_or_else(|| self.terminate(process))
     }
 
     fn terminate(&mut self, process: &Process) -> bool {

@@ -316,6 +316,8 @@ but stopping shows on the dashboard):
         // It wasn't running, or didn't answer in time.
         let _ = fs::remove_file(&request);
         let exe = user::program_dir().join(user::USER_EXE);
+        // Also the copy Firefox started for the extension.
+        pact_windows::processes::end_all(user::USER_EXE);
         // The program may take a moment to let go of its file.
         let mut copied = fs::copy(&new, &exe);
         for _ in 0..10 {
@@ -632,6 +634,8 @@ but stopping shows on the dashboard):
             &["delete", user::RUN_KEY, "/v", user::RUN_VALUE, "/f"],
         );
         let _ = fs::remove_file(user::startup_shortcut());
+        // Also the copy Firefox started for the extension.
+        pact_windows::processes::end_all(user::USER_EXE);
         // The program may take a moment to let go of its file.
         let mut removed = fs::remove_dir_all(user::program_dir());
         for _ in 0..10 {

@@ -21,9 +21,24 @@ fn main() {
     println!("cargo::rustc-env=PACT_BUILT_IN_KEY={key}");
     let server = std::env::var("PACT_SERVER").unwrap_or_default();
     println!("cargo::rustc-env=PACT_BUILT_IN_SERVER={}", server.trim());
+    println!(
+        "cargo::rustc-env=PACT_EXTENSION_VERSION={}",
+        extension_version()
+    );
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_manifest();
     }
+}
+
+/// The Firefox extension's version, once Mozilla has signed it: Firefox
+/// refuses to install one that isn't signed.
+fn extension_version() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+    let signed = dir.join("signed/pact-firefox.version");
+    println!("cargo::rerun-if-changed={}", dir.display());
+    std::fs::read_to_string(signed)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
 }
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

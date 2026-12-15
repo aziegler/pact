@@ -18,13 +18,16 @@ use windows::core::PWSTR;
 
 use crate::Sample;
 
-/// What's in front in this session, and how long since the last input.
+/// What's in front in this session, and how long since the last input. In
+/// Firefox, the website, when the extension says.
 pub fn sample() -> Sample {
-    Sample {
+    let mut sample = Sample {
         foreground_exe: foreground_exe().unwrap_or_default(),
         idle_seconds: idle_seconds(),
         playing: crate::audio::playing(),
-    }
+    };
+    pact_agent::browser::name_sites(&mut sample, &crate::user::data_dir());
+    sample
 }
 
 /// The file name of the program whose window is in front.

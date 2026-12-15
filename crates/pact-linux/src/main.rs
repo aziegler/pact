@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pact_agent::{Agent, Options, Paths, Settings, State};
+use pact_agent::{Agent, Options, Paths, Settings, State, browser};
 use pact_core::signed_key::VerifyingKey;
 use pact_core::{public_key_from_text, verify_config};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,12 @@ struct LinuxSettings {
 }
 
 fn main() {
+    if browser::started_by_firefox() {
+        if let Ok(dir) = data_dir() {
+            browser::run_host(&dir, std::slice::from_ref(&dir));
+        }
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
@@ -179,8 +185,12 @@ fn run() -> Result<(), String> {
         echo: true,
         ..Options::default()
     };
+    if let Err(error) = register_with_firefox() {
+        eprintln!("could not set up the Firefox extension: {error}");
+    }
+    let linux = Linux::new(settings.lock_command, paths.dir.clone());
     let paths_for_stop = paths.clone();
-    let mut agent = Agent::start(Linux::new(settings.lock_command), paths, key, options);
+    let mut agent = Agent::start(linux, paths, key, options);
     loop {
         agent.tick();
         let received = signal.load(Ordering::Relaxed);
@@ -237,7 +247,7 @@ fn why_terminated(paths: &Paths) -> (String, bool) {
 
 fn sample() -> Result<(), String> {
     use pact_agent::Platform;
-    let mut linux = Linux::new(None);
+    let mut linux = Linux::new(None, data_dir()?);
     for _ in 0..10 {
         match linux.samples().first() {
             Some(sample) => println!(
@@ -259,6 +269,23 @@ fn sample() -> Result<(), String> {
 fn status() -> Result<(), String> {
     print!("{}", pact_agent::status_text(&paths()?, &public_key()?));
     Ok(())
+}
+
+/// Where Firefox looks for the program the extension talks to.
+fn firefox_manifest() -> Result<PathBuf, String> {
+    Ok(home()?
+        .join(".mozilla/native-messaging-hosts")
+        .join(format!("{}.json", browser::HOST_NAME)))
+}
+
+fn register_with_firefox() -> Result<(), String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    let file = firefox_manifest()?;
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    fs::write(&file, browser::host_manifest(&program))
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -340,6 +367,7 @@ fn uninstall() -> Result<(), String> {
     let _ = systemctl(&["disable", "--now", UNIT]);
     let _ = fs::remove_file(home.join(".config/systemd/user").join(UNIT));
     let _ = fs::remove_dir_all(home.join(".local/lib/pact"));
+    let _ = fs::remove_file(firefox_manifest()?);
     systemctl(&["daemon-reload"])?;
     println!(
         "removed. Data stays in {}; delete it if you want.",

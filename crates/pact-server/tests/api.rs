@@ -773,8 +773,8 @@ async fn reports_store_time_per_program() {
     assert_eq!(
         apps,
         json!([
-            {"device": "PC", "day": "2026-12-04", "app": "Game.exe", "seconds": 120},
-            {"device": "PC", "day": "2026-12-04", "app": "firefox", "seconds": 600},
+            {"device": "PC", "day": "2026-12-04", "app": "Game.exe", "group": null, "seconds": 120},
+            {"device": "PC", "day": "2026-12-04", "app": "firefox", "group": null, "seconds": 600},
         ])
     );
 
@@ -1650,6 +1650,130 @@ async fn groups_are_shared_but_limits_are_each_persons() {
         .await;
     let (_, theirs) = groups(body["id"].as_i64().unwrap()).await;
     assert_eq!(theirs[0]["name"], "Play");
+}
+
+#[tokio::test]
+async fn websites_are_private_and_sorted_by_their_owner() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let mut all = rules(60);
+    all["limits"]["groups"] = json!([
+        {"name": "Games", "apps": ["Game.exe"], "daily_minutes": 60},
+        {"name": "Music", "apps": ["spotify.exe"], "daily_minutes": pact_core::NO_LIMIT},
+        {"name": "Work", "apps": ["wikipedia.org"], "daily_minutes": pact_core::NO_LIMIT, "public": true},
+    ]);
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(all))
+        .await;
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "PC", "user": 2})),
+        )
+        .await;
+    let pc = format!("device:{}", body["token"].as_str().unwrap());
+    let report = async || {
+        let body = json!({
+            "device_time": chrono::Utc::now().timestamp(),
+            "usage": [{"day": "2026-12-04", "seconds": {}, "apps":
+                {"secret.com": 60, "other.org": 30, "wikipedia.org": 600, "Game.exe": 90}}],
+        });
+        t.call("POST", "/api/device/report", Some(&pc), Some(body))
+            .await
+            .1
+    };
+    report().await;
+    let apps = async |who: &str| -> Vec<(String, Option<String>, i64)> {
+        let path = "/api/apps?from=2026-12-01&to=2026-12-31&user=2";
+        let (_, body, _) = t.call("GET", path, Some(who), None).await;
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["app"].as_str().unwrap().to_owned(),
+                    r["group"].as_str().map(str::to_owned),
+                    r["seconds"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let row = |app: &str, group: Option<&str>, seconds| {
+        (app.to_owned(), group.map(str::to_owned), seconds)
+    };
+    let seen = apps(&parent).await;
+    assert!(seen.contains(&row("(websites)", None, 90)), "{seen:?}");
+    assert!(seen.contains(&row("wikipedia.org", Some("Work"), 600)));
+    assert!(seen.contains(&row("Game.exe", Some("Games"), 90)));
+    assert_eq!(seen.len(), 3);
+    assert!(apps(&him).await.contains(&row("secret.com", None, 60)));
+
+    let sort = async |who: &str, site: &str, group: Value| {
+        let body = json!({"site": site, "group": group});
+        t.call("PUT", "/api/my-sites", Some(who), Some(body))
+            .await
+            .0
+    };
+    assert_eq!(
+        sort(&him, "secret.com", json!("Games")).await,
+        StatusCode::NO_CONTENT
+    );
+    // Not into groups without a limit, nor out of where the rules put it.
+    for (site, group, status) in [
+        ("other.org", "Work", StatusCode::BAD_REQUEST),
+        ("other.org", "Music", StatusCode::BAD_REQUEST),
+        ("other.org", "Nope", StatusCode::BAD_REQUEST),
+        ("Game.exe", "Games", StatusCode::BAD_REQUEST),
+        ("wikipedia.org", "Games", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            sort(&him, site, json!(group)).await,
+            status,
+            "{site} {group}"
+        );
+    }
+    assert!(
+        apps(&him)
+            .await
+            .contains(&row("secret.com", Some("Games"), 60))
+    );
+    let seen = apps(&parent).await;
+    assert!(
+        seen.contains(&row("(websites)", Some("Games"), 60)),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&row("(websites)", None, 30)));
+
+    // His devices are told; nobody else is, anywhere.
+    assert_eq!(report().await["sites"], json!({"secret.com": "Games"}));
+    for path in ["/api/names", "/api/config?user=2", "/api/events?user=2"] {
+        let (_, body, _) = t.call("GET", path, Some(&parent), None).await;
+        let text = body.to_string();
+        assert!(
+            !text.contains("secret") && !text.contains("other.org"),
+            "{path}: {text}"
+        );
+    }
+    let (_, names, _) = t.call("GET", "/api/names", Some(&him), None).await;
+    assert!(names.to_string().contains("secret.com"));
+
+    // Devices never hear about "public": older ones would refuse the rules.
+    let (_, signed, _) = t
+        .call("GET", "/api/device/config?have=0", Some(&pc), None)
+        .await;
+    let config = verify_config(&t.public, &signed.to_string()).unwrap();
+    assert!(!config.limits.groups.iter().any(|g| g.public));
+
+    // Once its group loses its limit, the website no longer counts there.
+    let mut free = rules(60);
+    free["limits"]["groups"] = json!([
+        {"name": "Games", "apps": ["Game.exe"], "daily_minutes": pact_core::NO_LIMIT},
+    ]);
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(free))
+        .await;
+    assert_eq!(report().await["sites"], json!({}));
 }
 
 #[tokio::test]

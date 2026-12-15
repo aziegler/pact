@@ -379,6 +379,7 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
                         sessions: None,
                         by_days: Vec::new(),
                         break_closes: Vec::new(),
+                        public: false,
                     });
                 },
                 "Add a group"
@@ -777,6 +778,21 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                     if !shown.is_empty() {
                         p { class: "muted small", {shown.join(" · ")} }
                     }
+                }
+            }
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: group.public,
+                    onchange: move |e| draft.write().limits.groups[index].public = e.checked(),
+                }
+                "Public: for work or school"
+            }
+            p { class: "muted small",
+                if group.public {
+                    "Everyone sees its websites by name, and only an approver adds to it."
+                } else {
+                    "Each person's websites in it are only theirs to see, and they can sort their own into it if it has a limit."
                 }
             }
             BreakCloses { index, group: group.clone(), others_limited, draft }

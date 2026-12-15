@@ -460,7 +460,11 @@ impl<P: Platform> Agent<P> {
     fn limits(&self) -> Limits {
         self.store
             .config()
-            .map(|c| c.limits.on(self.state.ledger.day))
+            .map(|c| {
+                c.limits
+                    .on(self.state.ledger.day)
+                    .with_own_sites(&self.state.sites)
+            })
             .unwrap_or_default()
     }
 
@@ -608,7 +612,11 @@ impl<P: Platform> Agent<P> {
             let failed: Vec<String> = closing
                 .into_iter()
                 .filter(|(process, page)| !self.platform.close(process, page.as_deref()))
-                .map(|(process, _)| process.exe.clone())
+                // Reported, so never with a website's name.
+                .map(|(process, _)| match pact_core::kind_of(&process.exe) {
+                    pact_core::Kind::Site => "a website".to_owned(),
+                    _ => process.exe.clone(),
+                })
                 .collect();
             let quiet = self
                 .close_notices
@@ -785,6 +793,15 @@ impl<P: Platform> Agent<P> {
         }
         if answer.more_time.is_some() {
             self.state.more_time = answer.more_time;
+        }
+        if let Some(sites) = answer.sites
+            && sites != self.state.sites
+        {
+            self.state.sites = sites;
+            // As for new rules, the whole day counts under the new groups.
+            let limits = self.limits();
+            self.state.ledger.regroup(&limits);
+            self.log("websites sorted into groups by their owner: taken");
         }
         if answer.owner.is_some() {
             self.state.owner = answer.owner;

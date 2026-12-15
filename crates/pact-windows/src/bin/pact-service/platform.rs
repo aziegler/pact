@@ -4,8 +4,9 @@
 
 use std::ffi::c_void;
 
+use pact_agent::browser::{self, Closer};
 use pact_agent::{Link, Platform, Process, Sample};
-use pact_windows::{post_notice, processes, wide};
+use pact_windows::{data_dir, post_notice, processes, wide};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSSendMessageW,
@@ -20,11 +21,15 @@ use crate::samples::{Samples, fresh};
 
 pub struct Windows {
     samples: Samples,
+    closer: Closer,
 }
 
 impl Windows {
     pub fn new(samples: Samples) -> Self {
-        Windows { samples }
+        Windows {
+            samples,
+            closer: Closer::new(&data_dir()),
+        }
     }
 }
 
@@ -34,7 +39,15 @@ impl Platform for Windows {
     }
 
     fn processes(&mut self) -> Vec<Process> {
-        processes::running()
+        let mut all = processes::running();
+        all.extend(browser::open_sites(&fresh(&self.samples)));
+        all
+    }
+
+    fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+        self.closer
+            .close(process, page)
+            .unwrap_or_else(|| self.terminate(process))
     }
 
     fn terminate(&mut self, process: &Process) -> bool {

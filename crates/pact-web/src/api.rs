@@ -198,7 +198,11 @@ fn yes() -> bool {
 pub struct AppRow {
     pub device: String,
     pub day: String,
+    /// "(websites)" for someone else's, outside public groups.
     pub app: String,
+    /// The group it counts in, with websites its owner sorted themselves.
+    #[serde(default)]
+    pub group: Option<String>,
     pub seconds: u64,
 }
 

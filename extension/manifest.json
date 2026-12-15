@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Pact",
+  "version": "1.0",
+  "description": "Tells the Pact program on this computer which website is open, so its time counts in the right group. Only the website's name, never the page.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "pact@aziegler.github.io",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["browsingActivity"] }
+    }
+  },
+  "permissions": ["tabs", "nativeMessaging"],
+  "background": { "scripts": ["background.js"] }
+}

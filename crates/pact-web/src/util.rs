@@ -102,6 +102,7 @@ fn label(key: &str) -> String {
         "minutes" => "minutes each",
         "break_minutes" => "break (min)",
         "by_days" => "limits on some days",
+        "public" => "websites shown by name",
         "break_closes" => "also closed during breaks",
         "day_starts" => "day starts",
         "idle_minutes" => "idle after (min)",

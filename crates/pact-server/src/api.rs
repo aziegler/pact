@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_TYPE, SET_COOKIE};
@@ -8,7 +8,9 @@ use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use chrono::NaiveDate;
 use pact_core::signed_key::SigningKey;
-use pact_core::{Config, EventKind, Limits, Rules, Schedule, sign_config};
+use pact_core::{
+    Config, EventKind, Kind, Limits, PRIVATE_SITES, Rules, Schedule, kind_of, sign_config, site_of,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +55,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/devices/{id}/pair", post(pair_again))
         .route("/api/usage", get(get_usage))
         .route("/api/apps", get(get_apps))
+        .route("/api/my-sites", put(put_my_site))
         .route("/api/sessions", get(get_sessions))
         .route("/api/names", get(get_names).put(put_name))
         .route("/api/events", get(get_events))
@@ -355,6 +358,12 @@ fn apply_rules(
             ),
         )?;
     }
+    for (old, new) in &change.renamed {
+        db.execute("UPDATE own_sites SET grp = ?2 WHERE grp = ?1", [old, new])?;
+    }
+    for group in change.removed(&shared) {
+        db.execute("DELETE FROM own_sites WHERE grp = ?1", [group])?;
+    }
     let version = store_rules(db, key, owner, rules, by, request)?;
     for person in people.into_iter().filter(|&id| id != owner) {
         let before = rules_of(db, person)?;
@@ -382,7 +391,13 @@ fn store_rules(
 ) -> ApiResult<u64> {
     let version = db::highest_version(db)? + 1;
     let config = rules.into_config(version);
-    let signed = sign_config(key, &config)?;
+    // Devices don't need to know which groups are public, and older ones
+    // refuse fields they don't know.
+    let mut for_devices = config.clone();
+    for group in &mut for_devices.limits.groups {
+        group.public = false;
+    }
+    let signed = sign_config(key, &for_devices)?;
     db.execute(
         "INSERT INTO configs (version, config_json, signed, created_at, created_by, request_id, user_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1093,7 +1108,7 @@ async fn health() -> Json<Value> {
 /// Time per program, device and day.
 async fn get_apps(
     State(state): State<Shared>,
-    _: User,
+    viewer: User,
     Query(range): Query<Range>,
 ) -> ApiResult<Json<Vec<Value>>> {
     let today = crate::zone::today(crate::zone::get(&state.db()));
@@ -1102,25 +1117,173 @@ async fn get_apps(
         .from
         .unwrap_or_else(|| to - chrono::Duration::days(30));
     let db = state.db();
-    let mut statement = db.prepare(
-        "SELECT d.name, a.day, a.app, a.seconds FROM app_usage a JOIN devices d ON d.id = a.device_id
-         WHERE a.day >= ?1 AND a.day <= ?2 AND (?3 IS NULL OR d.user_id = ?3)
-         ORDER BY a.day, d.name, a.app",
-    )?;
-    let rows = statement
+    type Row = (String, String, String, i64, Option<i64>);
+    let rows: Vec<Row> = db
+        .prepare(
+            "SELECT d.name, a.day, a.app, a.seconds, d.user_id
+             FROM app_usage a JOIN devices d ON d.id = a.device_id
+             WHERE a.day >= ?1 AND a.day <= ?2 AND (?3 IS NULL OR d.user_id = ?3)
+             ORDER BY a.day, d.name, a.app",
+        )?
         .query_map(
             params![from.to_string(), to.to_string(), range.user],
             |row| {
-                Ok(json!({
-                    "device": row.get::<_, String>(0)?,
-                    "day": row.get::<_, String>(1)?,
-                    "app": row.get::<_, String>(2)?,
-                    "seconds": row.get::<_, i64>(3)?,
-                }))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             },
         )?
         .collect::<Result<_, _>>()?;
-    Ok(Json(rows))
+
+    let mut sorted: BTreeMap<Option<i64>, Sorted> = BTreeMap::new();
+    // Added up, since a person's websites share one line per group for others.
+    let mut totals: BTreeMap<(String, String, String, Option<String>), i64> = BTreeMap::new();
+    for (device, day, app, seconds, owner) in rows {
+        let groups = match sorted.entry(owner) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(match owner {
+                Some(owner) => Sorted::of(&db, owner)?,
+                None => Sorted::default(),
+            }),
+        };
+        let hidden =
+            owner != Some(viewer.id) && kind_of(&app) == Kind::Site && !groups.is_public(&app);
+        let group = groups.group_of(&app);
+        let app = if hidden { PRIVATE_SITES.into() } else { app };
+        *totals.entry((day, device, app, group)).or_default() += seconds;
+    }
+    Ok(Json(
+        totals
+            .into_iter()
+            .map(|((day, device, app, group), seconds)| {
+                json!({
+                    "device": device,
+                    "day": day,
+                    "app": app,
+                    "group": group,
+                    "seconds": seconds,
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// Someone's groups, with the websites they sorted themselves.
+#[derive(Default)]
+struct Sorted {
+    limits: Limits,
+}
+
+impl Sorted {
+    fn of(db: &Connection, person: i64) -> ApiResult<Sorted> {
+        let limits = rules_of(db, person)?.map(|r| r.limits).unwrap_or_default();
+        Ok(Sorted {
+            limits: limits.with_own_sites(&own_sites(db, person)?),
+        })
+    }
+
+    fn group_of(&self, app: &str) -> Option<String> {
+        self.limits.group_of(app).map(|g| g.name.clone())
+    }
+
+    fn is_public(&self, app: &str) -> bool {
+        self.limits.group_of(app).is_some_and(|g| g.public)
+    }
+}
+
+/// The websites someone sorted into groups themselves. One put in a group
+/// that has since become public, or lost its limit, no longer counts there.
+fn own_sites(db: &Connection, person: i64) -> ApiResult<BTreeMap<String, String>> {
+    let limits = rules_of(db, person)?.map(|r| r.limits).unwrap_or_default();
+    let approver = db::user_by_id(db, person)?.is_some_and(|u| u.role == Role::Approver);
+    let allowed: BTreeSet<&str> = limits
+        .groups
+        .iter()
+        .filter(|g| g.takes_own_sites() || (approver && !g.public))
+        .map(|g| g.name.as_str())
+        .collect();
+    Ok(db
+        .prepare("SELECT site, grp FROM own_sites WHERE user_id = ?1")?
+        .query_map([person], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(_, group)| allowed.contains(group.as_str()))
+        .collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SortSite {
+    site: String,
+    /// None takes it out of its group.
+    group: Option<String>,
+}
+
+/// How many websites one person can sort.
+const MAX_OWN_SITES: i64 = 5000;
+
+/// Sorts one of your own websites, seen by nobody else. Members only use
+/// groups that limit them, so this can't give them more time than the rules
+/// already do.
+async fn put_my_site(
+    State(state): State<Shared>,
+    user: User,
+    Json(body): Json<SortSite>,
+) -> ApiResult<StatusCode> {
+    let site =
+        site_of(&body.site).ok_or_else(|| ApiError::BadRequest("that isn't a website".into()))?;
+    let db = state.db();
+    let Some(name) = body.group else {
+        db.execute(
+            "DELETE FROM own_sites WHERE user_id = ?1 AND site = ?2",
+            params![user.id, site],
+        )?;
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let limits = rules_of(&db, user.id)?
+        .map(|r| r.limits)
+        .unwrap_or_default();
+    if let Some(shared) = limits.group_of(&site) {
+        return Err(ApiError::Conflict(format!(
+            "the rules put it in {} for everyone: ask to move it",
+            shared.name
+        )));
+    }
+    let group = limits
+        .groups
+        .iter()
+        .find(|g| g.name == name)
+        .ok_or_else(|| ApiError::BadRequest(format!("there's no group {name}")))?;
+    if group.public {
+        return Err(ApiError::BadRequest(format!(
+            "{name} shows its websites to everyone: add it through the rules"
+        )));
+    }
+    if user.role != Role::Approver && !group.takes_own_sites() {
+        return Err(ApiError::BadRequest(format!(
+            "{name} has no limit: ask an approver to add it"
+        )));
+    }
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM own_sites WHERE user_id = ?1",
+        [user.id],
+        |row| row.get(0),
+    )?;
+    if count >= MAX_OWN_SITES {
+        return Err(ApiError::BadRequest("too many websites sorted".into()));
+    }
+    db.execute(
+        "INSERT INTO own_sites (user_id, site, grp) VALUES (?1, ?2, ?3)
+         ON CONFLICT (user_id, site) DO UPDATE SET grp = excluded.grp",
+        params![user.id, site, name],
+    )?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The longest name an approver can give.
@@ -1129,17 +1292,30 @@ const MAX_LABEL: usize = 80;
 const MAX_RAW_NAME: usize = 300;
 
 /// Every name devices have recorded, and the names approvers gave them.
-async fn get_names(State(state): State<Shared>, _: User) -> ApiResult<Json<Value>> {
+async fn get_names(State(state): State<Shared>, user: User) -> ApiResult<Json<Value>> {
     let db = state.db();
+    let groups = Sorted::of(&db, user.id)?;
+    let own: BTreeSet<String> = db
+        .prepare(
+            "SELECT DISTINCT a.app FROM app_usage a JOIN devices d ON d.id = a.device_id
+             WHERE d.user_id = ?1",
+        )?
+        .query_map([user.id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    // Others' websites stay theirs, except in public groups.
+    let visible =
+        |name: &str| kind_of(name) != Kind::Site || own.contains(name) || groups.is_public(name);
     let recorded: Vec<String> = db
         .prepare("SELECT DISTINCT app FROM app_usage ORDER BY app COLLATE NOCASE")?
-        .query_map([], |row| row.get(0))?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .filter(|name| name.as_ref().map_or(true, |name| visible(name)))
         .collect::<Result<_, _>>()?;
     let labels: serde_json::Map<String, Value> = db
         .prepare("SELECT name, label FROM program_names")?
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, Value::String(row.get(1)?)))
         })?
+        .filter(|entry| entry.as_ref().map_or(true, |(name, _)| visible(name)))
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({ "recorded": recorded, "labels": labels })))
 }
@@ -1544,6 +1720,7 @@ async fn device_report(
         .max()
         .unwrap_or_else(|| crate::zone::today(crate::zone::get(&transaction)));
     let more_time = can_take_time(&transaction, device.owner, day)?;
+    let own_sites = own_sites(&transaction, device.owner)?;
     let updates: bool = transaction.query_row(
         "SELECT auto_update FROM devices WHERE id = ?1",
         [device.id],
@@ -1567,6 +1744,7 @@ async fn device_report(
         "sessions": sessions,
         "more_time": more_time,
         "updates": updates,
+        "sites": own_sites,
     })))
 }
 

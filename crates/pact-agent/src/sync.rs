@@ -89,6 +89,9 @@ pub struct Answer {
     /// Sessions the other devices know of, for groups used in sessions.
     #[serde(default)]
     pub sessions: Option<SharedSessions>,
+    /// Websites the owner sorted into groups themselves.
+    #[serde(default)]
+    pub sites: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

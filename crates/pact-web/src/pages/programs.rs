@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
-use pact_core::{Group, Kind, Limits, OTHERS_GROUP, covers, is_protected, kind_of};
+use pact_core::{Group, Kind, Limits, OTHERS_GROUP, PRIVATE_SITES, covers, is_protected, kind_of};
 
 use crate::api::{self, AppRow, Created, Saved};
 use crate::names::use_names;
@@ -18,25 +18,29 @@ const SHORT_LIST: usize = 12;
 #[derive(Clone, PartialEq)]
 struct Program {
     name: String,
+    group: Option<String>,
     seconds: u64,
     days: usize,
 }
 
 /// Adds rows up per program, most used first. Under a minute is left out.
 fn programs(rows: &[AppRow]) -> Vec<Program> {
-    let mut seconds: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut days: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    // Per group too: someone else's websites are one line in each.
+    let mut seconds: BTreeMap<(&str, Option<&str>), u64> = BTreeMap::new();
+    let mut days: BTreeMap<(&str, Option<&str>), BTreeSet<&str>> = BTreeMap::new();
     for row in rows {
-        *seconds.entry(&row.app).or_default() += row.seconds;
-        days.entry(&row.app).or_default().insert(&row.day);
+        let key = (row.app.as_str(), row.group.as_deref());
+        *seconds.entry(key).or_default() += row.seconds;
+        days.entry(key).or_default().insert(&row.day);
     }
     let mut list: Vec<Program> = seconds
         .into_iter()
         .filter(|(_, seconds)| *seconds >= 60)
-        .map(|(name, seconds)| Program {
-            name: name.to_owned(),
+        .map(|(key, seconds)| Program {
+            name: key.0.to_owned(),
+            group: key.1.map(str::to_owned),
             seconds,
-            days: days.get(name).map_or(0, BTreeSet::len),
+            days: days.get(&key).map_or(0, BTreeSet::len),
         })
         .collect();
     list.sort_by(|a, b| b.seconds.cmp(&a.seconds).then_with(|| a.name.cmp(&b.name)));
@@ -52,7 +56,11 @@ fn sorted(list: Vec<Program>, limits: &Limits) -> (Vec<(String, Vec<Program>)>, 
         .collect();
     let mut loose = Vec::new();
     for program in list {
-        match limits.groups.iter().position(|g| g.matches(&program.name)) {
+        let index = program
+            .group
+            .as_ref()
+            .and_then(|name| limits.groups.iter().position(|g| &g.name == name));
+        match index {
             Some(index) => grouped[index].1.push(program),
             None => loose.push(program),
         }
@@ -82,7 +90,9 @@ pub fn ProgramList(
     } else {
         SHORT_LIST.min(loose.len())
     };
-    let group_names: Vec<String> = limits.groups.iter().map(|g| g.name.clone()).collect();
+    let groups = limits.groups.clone();
+    let mine = add_for == Some(use_me().id);
+    let any_hidden = list.iter().any(|p| p.name == PRIVATE_SITES);
     let loose_title = if limits.others.is_some() {
         OTHERS_GROUP.to_owned()
     } else {
@@ -92,8 +102,10 @@ pub fn ProgramList(
     // A key to the icons, for the kinds there are.
     let kinds: Vec<Kind> = [Kind::Site, Kind::App, Kind::Program]
         .into_iter()
-        .filter(|kind| list.iter().any(|p| kind_of(&p.name) == *kind))
+        .filter(|kind| list.iter().any(|p| kind_shown(&p.name) == *kind))
         .collect();
+
+    let kinds_have_sites = kinds.contains(&Kind::Site);
 
     rsx! {
         section { class: "card",
@@ -111,7 +123,12 @@ pub fn ProgramList(
             if list.is_empty() {
                 p { class: "muted", "Nothing recorded yet." }
             }
-            for (group, programs) in grouped {
+            if mine && kinds_have_sites {
+                p { class: "muted small", "Only you see the names of your websites, except in public groups." }
+            } else if any_hidden {
+                p { class: "muted small", "Website names are private: only their time shows, except in public groups." }
+            }
+            for (group , programs) in grouped {
                 div { key: "{group}", class: "program-group",
                     h3 {
                         "{group} "
@@ -126,7 +143,7 @@ pub fn ProgramList(
                                 program,
                                 top,
                                 per_day,
-                                add: add_for.map(|user| (user, group_names.clone())),
+                                add: add_for.map(|user| (user, groups.clone())),
                                 current: group.clone(),
                                 on_changed,
                             }
@@ -149,7 +166,7 @@ pub fn ProgramList(
                                 per_day,
                                 add: add_for
                                     .filter(|_| !is_protected(&program.name))
-                                    .map(|user| (user, group_names.clone())),
+                                    .map(|user| (user, groups.clone())),
                                 on_changed,
                             }
                         }
@@ -172,18 +189,23 @@ fn ProgramRow(
     program: Program,
     top: u64,
     per_day: bool,
-    /// Through whose rules it can change groups, and the groups' names.
+    /// Through whose rules it can change groups, and the groups.
     #[props(default)]
-    add: Option<(i64, Vec<String>)>,
+    add: Option<(i64, Vec<Group>)>,
     /// The group it's in.
     #[props(default)]
     current: Option<String>,
     #[props(default)] on_changed: EventHandler<()>,
 ) -> Element {
-    let kind = kind_of(&program.name);
-    let label = use_names().label(&program.name);
+    let kind = kind_shown(&program.name);
+    let hidden = program.name == PRIVATE_SITES;
+    let label = if hidden {
+        "Websites".to_owned()
+    } else {
+        use_names().label(&program.name)
+    };
     // The recorded name, for a name given to it.
-    let raw = (label != program.name).then(|| program.name.clone());
+    let raw = (!hidden && label != program.name).then(|| program.name.clone());
     rsx! {
         li { class: kind_class(kind),
             div { class: "meter-label",
@@ -207,10 +229,18 @@ fn ProgramRow(
                     width: "{program.seconds as f64 / top as f64 * 100.0}%",
                 }
             }
-            if let Some((user, groups)) = add {
+            if let Some((user, groups)) = add.filter(|_| !hidden) {
                 GroupMenu { program: program.name.clone(), user, groups, current, on_changed }
             }
         }
+    }
+}
+
+fn kind_shown(name: &str) -> Kind {
+    if name == PRIVATE_SITES {
+        Kind::Site
+    } else {
+        kind_of(name)
     }
 }
 
@@ -303,17 +333,30 @@ fn put_in_group(limits: &mut Limits, program: &str, to: Option<&str>) -> Result<
 
 /// A menu that puts a program in a group as soon as one is chosen: saved
 /// straight away by an approver, sent as a request by a member changing
-/// their own rules. Groups are shared, so it's for everyone.
+/// their own rules. Groups are shared, so it's for everyone. Except one's
+/// own websites: those are sorted for oneself alone, without asking, unless
+/// the group is public or has no limit.
 #[component]
 fn GroupMenu(
     program: String,
     user: i64,
-    groups: Vec<String>,
+    groups: Vec<Group>,
     /// The group it's in now.
     current: Option<String>,
     on_changed: EventHandler<()>,
 ) -> Element {
-    let approver = use_me().is_approver();
+    let me = use_me();
+    let approver = me.is_approver();
+    // One of the person's own websites that the rules don't place.
+    let own_site = user == me.id
+        && kind_of(&program) == Kind::Site
+        && !groups.iter().any(|g| g.matches(&program));
+    let sorts_alone = move |g: &Group| own_site && !g.public && (approver || g.takes_own_sites());
+    let alone: BTreeSet<String> = groups
+        .iter()
+        .filter(|g| sorts_alone(g))
+        .map(|g| g.name.clone())
+        .collect();
     let names = use_names();
     let mut naming = use_signal(|| false);
     let mut new_name = use_signal(String::new);
@@ -326,9 +369,21 @@ fn GroupMenu(
     let save = use_callback(move |to: Option<String>| {
         let program = program.clone();
         let label = label.clone();
+        let alone = match &to {
+            Some(name) => alone.contains(name),
+            None => own_site,
+        };
         spawn(async move {
             busy.set(true);
             let result: api::ApiResult<String> = async {
+                if alone {
+                    let body = serde_json::json!({ "site": program, "group": to });
+                    api::put::<_, ()>("/api/my-sites", &body).await?;
+                    return Ok(match &to {
+                        Some(group) => format!("Moved {label} to {group}, for you only."),
+                        None => format!("Moved {label} out of its group."),
+                    });
+                }
                 let (base, mut rules) = match api::config_of(user).await? {
                     Some(c) => (format!("&base={}", c.version), c.rules),
                     None => (String::new(), super::rules::starting_rules()),
@@ -359,7 +414,7 @@ fn GroupMenu(
                     naming.set(false);
                     new_name.set(String::new());
                     message.set(Some((true, text)));
-                    if approver {
+                    if approver || alone {
                         on_changed.call(());
                     }
                 }
@@ -367,15 +422,29 @@ fn GroupMenu(
             }
         });
     });
-    let title = match (&current, approver) {
+    let title = match (&current, approver || own_site) {
         (Some(_), true) => "Move…",
         (Some(_), false) => "Ask to move…",
         (None, true) => "Add to a group…",
         (None, false) => "Ask to add to a group…",
     };
-    let others: Vec<String> = groups
-        .into_iter()
-        .filter(|name| Some(name) != current.as_ref())
+    // Name, and what the menu says: a member asks for the groups they can't
+    // sort a website into themselves.
+    let others: Vec<(String, String)> = groups
+        .iter()
+        .filter(|g| Some(&g.name) != current.as_ref())
+        .map(|g| {
+            let text = if own_site && !sorts_alone(g) {
+                if approver {
+                    format!("{} (for everyone)", g.name)
+                } else {
+                    format!("{} (ask, showing its name)", g.name)
+                }
+            } else {
+                g.name.clone()
+            };
+            (g.name.clone(), text)
+        })
         .collect();
     rsx! {
         div { class: "add-to-group",
@@ -420,10 +489,13 @@ fn GroupMenu(
                             }
                         },
                         option { value: "", selected: true, "{title}" }
-                        for name in others.iter() {
-                            option { key: "{name}", value: "{name}", "{name}" }
+                        for (name, text) in others.iter() {
+                            option { key: "{name}", value: "{name}", "{text}" }
                         }
-                        option { value: NEW_GROUP, "New group…" }
+                        // A new group is for everyone, so its name would show.
+                        if !own_site {
+                            option { value: NEW_GROUP, "New group…" }
+                        }
                         if current.is_some() {
                             option { value: NO_GROUP, "No group" }
                         }

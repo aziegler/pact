@@ -21,6 +21,7 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use pact_agent::browser::{self, Closer};
     use pact_agent::{Agent, Link, Options, Platform, Process, Sample};
     use pact_windows::{log_to, processes, public_key, session, user};
     use windows::Win32::Foundation::{
@@ -49,15 +50,28 @@ mod imp {
     /// Set once the agent has saved and reported its stop.
     static STOPPED: AtomicBool = AtomicBool::new(false);
 
-    struct User;
+    struct User {
+        /// What was in front and playing at the last look.
+        last: Vec<Sample>,
+        closer: Closer,
+    }
 
     impl Platform for User {
         fn samples(&mut self) -> Vec<Sample> {
-            vec![session::sample()]
+            self.last = vec![session::sample()];
+            self.last.clone()
         }
 
         fn processes(&mut self) -> Vec<Process> {
-            processes::running()
+            let mut all = processes::running();
+            all.extend(browser::open_sites(&self.last));
+            all
+        }
+
+        fn close(&mut self, process: &Process, page: Option<&str>) -> bool {
+            self.closer
+                .close(process, page)
+                .unwrap_or_else(|| self.terminate(process))
         }
 
         fn terminate(&mut self, process: &Process) -> bool {
@@ -84,6 +98,10 @@ mod imp {
     }
 
     pub fn main() {
+        // Firefox starts a second copy for the extension.
+        if pact_windows::browser::host() {
+            return;
+        }
         // Written before anything else, to tell "Windows didn't start it"
         // from "it started and ended at once".
         let paths = user::paths();
@@ -130,7 +148,11 @@ mod imp {
                 update_files: vec![user::USER_EXE],
                 ..Options::default()
             };
-            let mut agent = Agent::start(User, paths, key, options);
+            let user = User {
+                last: Vec::new(),
+                closer: Closer::new(&paths.dir),
+            };
+            let mut agent = Agent::start(user, paths, key, options);
             let mut startup_checked: Option<Instant> = None;
             loop {
                 let started = Instant::now();
@@ -224,6 +246,9 @@ mod imp {
         }
         // Copies from before setup removed it keep the download mark.
         user::unblock(&exe);
+        if let Err(error) = pact_windows::browser::register(&exe) {
+            log(&format!("could not set up the Firefox extension: {error}"));
+        }
         match user::ensure_startup(&exe) {
             Ok(user::Startup::Fine) => {}
             Ok(user::Startup::Missing) => agent.report_problem(

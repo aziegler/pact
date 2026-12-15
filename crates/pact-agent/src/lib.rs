@@ -5,6 +5,7 @@
 //! and lock.
 
 mod agent;
+pub mod browser;
 pub mod clock;
 pub mod files;
 pub mod night;

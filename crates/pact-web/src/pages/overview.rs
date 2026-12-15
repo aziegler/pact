@@ -525,7 +525,7 @@ fn ProgramsToday(
     let add_for = (me.is_approver() || me.id == user).then_some(user);
     let limits = config.map(|c| c.rules.limits).unwrap_or_default();
     let today = budget_today(&limits);
-    let apps = use_resource(move || async move {
+    let mut apps = use_resource(move || async move {
         api::get::<Vec<AppRow>>(&format!("/api/apps?from={today}&to={today}&user={user}")).await
     });
     match &*apps.read() {
@@ -548,7 +548,10 @@ fn ProgramsToday(
                 limits: limits.clone(),
                 per_day: false,
                 add_for,
-                on_changed,
+                on_changed: move |()| {
+                    apps.restart();
+                    on_changed.call(());
+                },
             }
             }
         }

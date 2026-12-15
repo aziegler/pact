@@ -90,6 +90,12 @@ pub struct Group {
     /// sessions, by name; [`OTHERS_GROUP`] for programs in no group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub break_closes: Vec<String>,
+    /// For groups such as Work: everyone sees its websites by name, and only
+    /// an approver adds to it. In other groups, each person's websites are
+    /// theirs to see and sort. For the dashboard only: the server leaves it
+    /// out of what devices get.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
 }
 
 /// A group's limit on some days of the week, in place of its usual one.
@@ -326,6 +332,19 @@ impl Limits {
         self.groups.iter().find(|g| g.matches(exe))
     }
 
+    /// Puts websites their owner sorted into groups. The rules come first:
+    /// a site already in a group stays there.
+    pub fn with_own_sites(mut self, sites: &BTreeMap<String, String>) -> Limits {
+        for (site, name) in sites {
+            if self.group_of(site).is_none()
+                && let Some(group) = self.groups.iter_mut().find(|g| &g.name == name)
+            {
+                group.apps.push(site.clone());
+            }
+        }
+        self
+    }
+
     /// Whether time on `exe` counts as other programs: in no group, not
     /// allowed, and not something Pact must leave alone.
     pub fn counts_as_other(&self, exe: &str) -> bool {
@@ -356,6 +375,7 @@ impl Limits {
                 sessions: None,
                 by_days: Vec::new(),
                 break_closes: Vec::new(),
+                public: false,
             });
         }
         all
@@ -396,7 +416,19 @@ impl Group {
             sessions: None,
             by_days: Vec::new(),
             break_closes: Vec::new(),
+            public: false,
         }
+    }
+
+    /// Whether someone may put their own websites in it without asking: it
+    /// isn't public, and has a limit every day.
+    pub fn takes_own_sites(&self) -> bool {
+        !self.public
+            && !self.is_unlimited()
+            && self
+                .by_days
+                .iter()
+                .all(|r| r.sessions.is_some() || r.daily_minutes < NO_LIMIT)
     }
 
     /// Whether the group's own limit is none. Its day rules may still have
@@ -1008,6 +1040,7 @@ mod tests {
             sessions: None,
             by_days: Vec::new(),
             break_closes: Vec::new(),
+            public: false,
         }
     }
 

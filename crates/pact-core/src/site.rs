@@ -64,6 +64,9 @@ pub fn site_of(address: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What websites are shown as to anyone but the person who visited them.
+pub const PRIVATE_SITES: &str = "(websites)";
+
 /// What a recorded name stands for, to tell them apart on the dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -95,6 +98,10 @@ pub fn kind_of(name: &str) -> Kind {
         && first.bytes().all(|b| b.is_ascii_alphabetic())
         && psl::suffix(first.as_bytes()).is_some_and(|s| s.is_known());
     let reversed = country || PACKAGE_STARTS.contains(&first);
+    // Even so, `info.gouv.fr` or `air.fr` are whole domains, under a suffix
+    // no package ends with.
+    let labels: Vec<&str> = lower.split('.').collect();
+    let reversed = reversed && labels.len() == 2 && labels[1].len() != 2;
     if !reversed && site_of(&lower).as_deref() == Some(lower.as_str()) {
         Kind::Site
     } else {
@@ -173,6 +180,8 @@ mod tests {
             "youtube.com",
             "bbc.co.uk",
             "service-public.gouv.fr",
+            "info.gouv.fr",
+            "air.fr",
             "127.0.0.1",
         ] {
             assert_eq!(kind_of(site), Kind::Site, "{site}");

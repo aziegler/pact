@@ -10,6 +10,7 @@ use pact_core::{Group, Limits, OTHERS_GROUP};
 pub struct Listed {
     pub name: String,
     pub apps: Vec<String>,
+    pub public: bool,
 }
 
 pub fn listed(limits: &Limits) -> Vec<Listed> {
@@ -19,6 +20,7 @@ pub fn listed(limits: &Limits) -> Vec<Listed> {
         .map(|g| Listed {
             name: g.name.clone(),
             apps: g.apps.clone(),
+            public: g.public,
         })
         .collect()
 }
@@ -132,10 +134,15 @@ pub fn change(base: &[Listed], new: &mut Limits, current: &[Listed]) -> Change {
                 apps
             }
         };
+        let public = match (was, now) {
+            (Some(was), Some(now)) if was.public == group.public => now.public,
+            _ => group.public,
+        };
         if !apps.is_empty() {
             groups.push(Listed {
                 name: group.name.clone(),
                 apps,
+                public,
             });
         }
     }
@@ -169,6 +176,7 @@ pub fn adopt(
                 .or_else(|| fallback.and_then(|f| of(&f.groups, &g.name)))
                 .unwrap_or_else(|| Group::unlimited(&g.name, Vec::new()));
             group.apps = g.apps.clone();
+            group.public = g.public;
             group
         })
         .collect();
@@ -195,12 +203,16 @@ pub fn together<'a>(everyone: impl Iterator<Item = &'a Limits>) -> Vec<Listed> {
             .cloned()
             .collect();
         match all.iter_mut().find(|g| g.name == group.name) {
-            Some(known) => known.apps.extend(fresh),
+            Some(known) => {
+                known.apps.extend(fresh);
+                known.public |= group.public;
+            }
             // A group can't be empty.
             None if fresh.is_empty() => all.push(group),
             None => all.push(Listed {
                 name: group.name,
                 apps: fresh,
+                public: group.public,
             }),
         }
     }

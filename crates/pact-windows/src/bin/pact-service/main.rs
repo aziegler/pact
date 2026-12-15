@@ -133,6 +133,14 @@ mod imp {
         let paths = paths();
         let _ = fs::create_dir_all(&paths.dir);
         remove_old_programs();
+        match pact_agent_server(&paths) {
+            Some(server) => {
+                if let Err(error) = pact_windows::browser::require_extension(&server) {
+                    log(&format!("could not set up the Firefox extension: {error}"));
+                }
+            }
+            None => log("no server yet: the Firefox extension waits for the next start"),
+        }
         let samples = Samples::default();
         samples::serve(Arc::clone(&samples));
         let seen = Arc::clone(&samples);
@@ -233,6 +241,14 @@ mod imp {
             ServiceControlAccept::empty(),
             Duration::ZERO,
         )
+    }
+
+    /// The server in `agent.json`.
+    fn pact_agent_server(paths: &pact_agent::Paths) -> Option<String> {
+        let text = fs::read_to_string(paths.settings()).ok()?;
+        serde_json::from_str::<pact_agent::Settings>(&text)
+            .ok()
+            .map(|settings| settings.server)
     }
 
     /// Puts a downloaded build where `pact-setup update` would, so the
@@ -495,6 +511,9 @@ mod imp {
     /// Deletes the service, and leaves a background command to remove the files
     /// once this program has exited and they're no longer in use.
     fn uninstall() {
+        pact_windows::browser::forget_extension();
+        // Copies Firefox started for the extension keep the file in use.
+        pact_windows::processes::end_all(HELPER_EXE);
         let cleanup = format!(
             "ping -n 6 127.0.0.1 >nul & rmdir /s /q \"{}\" & rmdir /s /q \"{}\"",
             program_dir().display(),

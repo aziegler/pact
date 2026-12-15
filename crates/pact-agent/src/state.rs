@@ -84,6 +84,10 @@ pub struct State {
     /// From the server: false when this device is held at its build.
     #[serde(default)]
     pub updates: Option<bool>,
+    /// Websites the owner sorted into groups themselves, from the server.
+    /// Not in the rules, which everyone can read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sites: BTreeMap<String, String>,
 }
 
 impl State {
@@ -106,6 +110,7 @@ impl State {
             night_delays: BTreeMap::new(),
             more_time: None,
             updates: None,
+            sites: BTreeMap::new(),
         }
     }
 

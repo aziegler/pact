@@ -34,7 +34,16 @@ mod imp {
     const CONFIG_RELOAD: Duration = Duration::from_secs(5);
 
     pub fn run() {
+        // Firefox starts a second copy for the extension.
+        if pact_windows::browser::host() {
+            return;
+        }
         wait_to_be_the_only_helper();
+        if let Ok(exe) = std::env::current_exe()
+            && let Err(error) = pact_windows::browser::register(&exe)
+        {
+            log(&format!("could not set up the Firefox extension: {error}"));
+        }
 
         let mut config: Option<Config> = None;
         let mut agent: Option<pact_agent::State> = None;
