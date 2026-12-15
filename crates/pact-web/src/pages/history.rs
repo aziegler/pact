@@ -66,8 +66,8 @@ pub fn History() -> Element {
             .entry(row.day.clone())
             .or_default() += row.seconds;
     }
-    // Each group's limit per day, as its day rules give it.
-    let mut groups: Vec<(String, Option<Vec<u64>>)> = limits
+    // Each group's limit per day, as its day rules give it; none without.
+    let mut groups: Vec<(String, Vec<Option<u64>>)> = limits
         .budgets()
         .iter()
         .map(|g| {
@@ -75,18 +75,19 @@ pub fn History() -> Element {
                 .iter()
                 .map(|day| {
                     let g = g.on(day.weekday());
-                    let minutes = g
-                        .sessions
-                        .map_or(g.daily_minutes, |s| s.per_day * s.minutes);
-                    u64::from(minutes) * 60
+                    let minutes = match g.sessions {
+                        Some(s) => Some(s.per_day * s.minutes),
+                        None => (!g.is_unlimited()).then_some(g.daily_minutes),
+                    };
+                    minutes.map(|m| u64::from(m) * 60)
                 })
                 .collect();
-            (g.name.clone(), Some(per_day))
+            (g.name.clone(), per_day)
         })
         .collect();
     for name in per_group.keys() {
         if !groups.iter().any(|(g, _)| g == name) {
-            groups.push((name.clone(), None));
+            groups.push((name.clone(), Vec::new()));
         }
     }
 
@@ -124,16 +125,17 @@ pub fn History() -> Element {
 }
 
 #[component]
-fn GroupChart(name: String, limit: Option<Vec<u64>>, values: Vec<(NaiveDate, u64)>) -> Element {
+fn GroupChart(name: String, limit: Vec<Option<u64>>, values: Vec<(NaiveDate, u64)>) -> Element {
     const WIDTH: f64 = 640.0;
     const HEIGHT: f64 = 150.0;
     const LEFT: f64 = 8.0;
     const BOTTOM: f64 = 22.0;
     const TOP: f64 = 16.0;
 
-    let limit_of = |index: usize| limit.as_ref().and_then(|l| l.get(index).copied());
-    let lowest = limit.as_ref().and_then(|l| l.iter().min().copied());
-    let highest = limit.as_ref().and_then(|l| l.iter().max().copied());
+    let limit_of = |index: usize| limit.get(index).copied().flatten();
+    let lowest = limit.iter().flatten().min().copied();
+    let highest = limit.iter().flatten().max().copied();
+    let some_days = limit.iter().any(Option::is_none);
     let peak = values.iter().map(|(_, s)| *s).max().unwrap_or(0);
     let scale_max = peak.max(highest.unwrap_or(0)).max(600) as f64 * 1.1;
     let plot_height = HEIGHT - BOTTOM - TOP;
@@ -152,7 +154,10 @@ fn GroupChart(name: String, limit: Option<Vec<u64>>, values: Vec<(NaiveDate, u64
                 span { class: "muted",
                     if total == 0 { "not used" } else { "average {duration(average)} on days used" }
                     match (lowest, highest) {
-                        (Some(low), Some(high)) if low == high => rsx! { ", limit {duration(low)}" },
+                        (Some(low), Some(high)) if low == high => rsx! {
+                            ", limit {duration(low)}"
+                            if some_days { " on some days" }
+                        },
                         (Some(low), Some(high)) => rsx! { ", limit {duration(low)} to {duration(high)} depending on the day" },
                         _ => rsx! {},
                     }

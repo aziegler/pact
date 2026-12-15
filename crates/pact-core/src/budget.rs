@@ -39,6 +39,10 @@ impl Default for Limits {
 /// The name the budget for programs in no group is counted under.
 pub const OTHERS_GROUP: &str = "Other programs";
 
+/// A day's minutes that mean no limit: the whole day. Devices that predate
+/// this read it as a limit nobody reaches.
+pub const NO_LIMIT: u32 = 24 * 60;
+
 /// "More time" under this name moves night mode later: the minutes delay
 /// the night that starts on that day. No group may be called this.
 pub const NIGHT_DELAY: &str = "Night mode";
@@ -64,7 +68,7 @@ pub struct Group {
     pub name: String,
     /// Program file names, such as `"League of Legends.exe"`. Case doesn't matter.
     pub apps: Vec<String>,
-    /// 0 blocks the group entirely.
+    /// 0 blocks the group entirely; [`NO_LIMIT`] only counts its time.
     pub daily_minutes: u32,
     #[serde(default)]
     pub counting: Counting,
@@ -380,6 +384,27 @@ impl Limits {
 }
 
 impl Group {
+    /// A group that's only counted: no limit, nothing to warn about.
+    pub fn unlimited(name: &str, apps: Vec<String>) -> Group {
+        Group {
+            name: name.to_owned(),
+            apps,
+            daily_minutes: NO_LIMIT,
+            counting: Counting::default(),
+            warn_minutes: default_warn_minutes(),
+            grace_minutes: 0,
+            sessions: None,
+            by_days: Vec::new(),
+            break_closes: Vec::new(),
+        }
+    }
+
+    /// Whether the group's own limit is none. Its day rules may still have
+    /// some: ask on the result of [`Group::on`].
+    pub fn is_unlimited(&self) -> bool {
+        self.sessions.is_none() && self.daily_minutes >= NO_LIMIT
+    }
+
     /// The group as it applies on `weekday`, with no day rules left.
     pub fn on(&self, weekday: Weekday) -> Group {
         let mut group = self.clone();
@@ -645,6 +670,9 @@ impl Ledger {
         for group in &limits.budgets() {
             if let Some(rule) = group.sessions {
                 self.review_session(group, rule, active, now, &mut review);
+                continue;
+            }
+            if group.is_unlimited() {
                 continue;
             }
             let used = self.used(&group.name);
@@ -981,6 +1009,21 @@ mod tests {
             by_days: Vec::new(),
             break_closes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_group_with_no_limit_is_counted_but_never_closed() {
+        let limits = Limits {
+            groups: vec![Group::unlimited("Games", vec!["game.exe".into()])],
+            ..Limits::default()
+        };
+        limits.validate().unwrap();
+        let mut ledger = Ledger::new(NaiveDate::from_ymd_opt(2026, 12, 15).unwrap());
+        // Two devices at once can add up to more than a day.
+        ledger.add("Games", 30 * 3600);
+        let active = BTreeSet::from(["Games".to_owned()]);
+        assert_eq!(ledger.review(&limits, &active, 0), Review::default());
+        assert_eq!(ledger.used("Games"), 30 * 3600);
     }
 
     #[test]

@@ -175,7 +175,7 @@ device token), today's usage and unsent reports (`state.json`), and the log
 |---|---|---|
 | `name` | Shown in messages and totals | required |
 | `apps` | Program file names, as Task Manager's Details tab shows them | required |
-| `daily_minutes` | The allowance; `0` blocks the group | required |
+| `daily_minutes` | The allowance; `0` blocks the group, `1440` (a whole day) only counts it: "No limit" on the dashboard | required |
 | `counting` | `foreground`: while on screen and someone is active, or while playing sound (a video behind another window, on a second screen, or watched without touching anything). `running`: whenever open | `foreground` |
 | `warn_minutes` | Warnings before the allowance runs out | `[15, 5]` |
 | `grace_minutes` | Extra minutes after the limit before closing, such as to finish a match | `0` |
@@ -327,8 +327,8 @@ save and forwards `/api` to a server on `127.0.0.1:8080`.
 |---|---|
 | (top) | With more than one person, a row of names chooses whose rules and usage the pages show |
 | Today | Minutes per group against its limit (with a Device menu, as on History, to see one device; the choice carries over between the two pages), with more time given today; for approvers, "More time…" (+15, +30 or +60 minutes, with a note); that person's devices and events |
-| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group (on Today too, each with an icon and color for a website, phone app or computer program), each with "Add to a group…", on Today and in History (saved by an approver, sent as a request by a member for their own rules) |
-| Rules | That person's night windows, budget groups and the budget for programs in no group. Removing a group asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
+| History | 30 days per group, days over the limit in orange; programs sorted into their groups, then those in no group (on Today too, each with an icon and color for a website, phone app or computer program), each with a menu to add it to a group, move it, take it out, or make a new group, on Today and in History (saved as soon as it's chosen by an approver, sent as a request by a member for their own rules) |
+| Rules | That person's night windows, budget groups and the budget for programs in no group. Groups are shared: their names and programs are the same for everyone, and each person has their own limits for them, or "No limit". A new group comes without a limit for the others. "Add a program seen on a device" picks one by its readable name. Removing a group removes it for everyone, asks for confirmation, and saving it is recorded in the events. The approver saves (signs a new version); a member sends changes to their own rules as a request with a note, and sees others' read-only |
 | Requests | Each proposal as a list of what it changes, compared with its author's rules, with Approve and Reject for the approver |
 | Devices | Everyone's devices and whose rules each follows (approvers can change it); adding a device for someone, or making a new code for one (a pairing code valid 15 minutes, with how to use it); revoking one; the device programs to download |
 | Account | Notifications for this browser, password change; for the approver, people and adding someone; the time zone; and program names: the readable name shown for each program, phone app or website recorded (built-in ones for common names, such as WhatsApp for `com.whatsapp`; devices and rules keep the raw name) |
@@ -362,7 +362,7 @@ The API, all under `/api`:
 |---|---|---|
 | `POST login`, `POST logout`, `GET me`, `POST me/password` | anyone / logged in | Sessions. Wrong passwords are limited (see below) |
 | `GET users`, `POST users` | logged in / approver | Accounts |
-| `GET config?user=`, `PUT config?user=` | logged in / approver | Someone's rules in force (your own without `user`); saving signs a new version |
+| `GET config?user=`, `PUT config?user=&base=` | logged in / approver | Someone's rules in force (your own without `user`); saving signs a new version, and one for everyone whose groups change with it. `base` is the version the change started from, so groups changed since are kept |
 | `GET configs?user=` | logged in | Every version, whose, who made it, and from which request |
 | `GET requests`, `POST requests` | logged in | Proposed changes, each to its author's own rules |
 | `POST requests/{id}/approve`, `…/reject` | approver | Decide; approving signs a new version |
@@ -598,7 +598,7 @@ Save these rules on the dashboard; the PC takes them within a minute.
 | S2 | Give the PC to yourself on the Devices page, then use the Test group's app on it and on your Linux PC | Both count against your one budget. Give it back to him: it takes his rules within a minute |
 | S2b | On Today, give him "More time…" +15 for the Test group after it closed | The group reopens within a minute, `status` shows "+ 15 more today" |
 | S2c | Give him 30 minutes a day on his Rules page; log in as him and take 15 | It applies within a minute, you get a notification, Today shows 15 of 30 left |
-| S2e | In History, add a program in no group to the Test group; then remove the group on the Rules page | It's counted with the group within a minute; removing asks first, and Today's events say who removed it |
+| S2e | In History, put a program in no group in the Test group with its menu; then remove the group on the Rules page | It's counted with the group within a minute; removing asks first, and Today's events say who removed it |
 | S2f | Limit other programs to 2 minutes, with your terminal as never counted; use a browser | Warnings, then the browser closes when it's in front; the terminal and the taskbar keep working |
 | S2d | Turn on limit warnings on your phone, then let his Test group run out | The notification has "More time…", which opens his Today with the choices ready |
 | S3 | Add a night window for this PC only, a few minutes from now | Only this PC warns and locks |

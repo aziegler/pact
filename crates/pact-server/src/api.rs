@@ -8,7 +8,7 @@ use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use chrono::NaiveDate;
 use pact_core::signed_key::SigningKey;
-use pact_core::{Config, EventKind, Rules, sign_config};
+use pact_core::{Config, EventKind, Limits, Rules, Schedule, sign_config};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use crate::db::{self, User};
 use crate::error::{ApiError, ApiResult};
 use crate::push::{self, Audience, Message, Topic};
 use crate::throttle::ClientAddress;
-use crate::{Shared, now};
+use crate::{Shared, groups, now};
 
 /// A device's clock this far from the server's is reported as an event.
 const CLOCK_TOLERANCE: i64 = 5 * 60;
@@ -265,8 +265,10 @@ async fn create_user(
             "passwords need at least {MIN_PASSWORD} characters"
         )));
     }
-    let id = db::add_user(&state.db(), &body.name, &body.password, body.role)
-        .map_err(ApiError::Conflict)?;
+    let db = state.db();
+    let id =
+        db::add_user(&db, &body.name, &body.password, body.role).map_err(ApiError::Conflict)?;
+    share_groups(&db, state.key())?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -286,8 +288,91 @@ fn parse_config(text: &str) -> ApiResult<Config> {
     Ok(serde_json::from_str(text)?)
 }
 
-/// Signs `rules` as `owner`'s next version and stores it.
+/// What a change to someone's rules started from, so a change made from an
+/// older version doesn't undo what happened to the groups since.
+enum Base {
+    Current,
+    Version(Option<i64>),
+}
+
+/// Signs `rules` as `owner`'s next version and stores it. The groups' names
+/// and programs are shared: everyone else's rules follow, keeping their own
+/// limits. Call it in a transaction.
 fn apply_rules(
+    db: &Connection,
+    key: &SigningKey,
+    owner: i64,
+    mut rules: Rules,
+    base: Base,
+    by: i64,
+    request: Option<i64>,
+) -> ApiResult<u64> {
+    rules
+        .validate()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let current = rules_of(db, owner)?.map(|r| r.limits).unwrap_or_default();
+    let base = match base {
+        Base::Current => current.clone(),
+        Base::Version(None) => Limits::default(),
+        Base::Version(Some(version)) => db
+            .query_row(
+                "SELECT config_json FROM configs WHERE version = ?1 AND user_id = ?2",
+                [version, owner],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|text| parse_config(&text))
+            .transpose()?
+            .map_or_else(|| current.clone(), |c| c.limits),
+    };
+    // Someone with no rules yet still sees the household's groups.
+    let people = people(db)?;
+    let mut shared = groups::listed(&current);
+    if shared.is_empty() {
+        for &person in &people {
+            if let Some(theirs) = rules_of(db, person)? {
+                shared = groups::listed(&theirs.limits);
+                if !shared.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let change = groups::change(&groups::listed(&base), &mut rules.limits, &shared);
+    groups::adopt(&mut rules.limits, &change.groups, &[], Some(&current));
+
+    let who: String = db.query_row("SELECT name FROM users WHERE id = ?1", [by], |row| {
+        row.get(0)
+    })?;
+    for group in change.removed(&shared) {
+        db::add_event(
+            db,
+            None,
+            now(),
+            EventKind::Info,
+            &format!(
+                "{who} removed the group {group} for everyone: its programs no longer have a limit of their own"
+            ),
+        )?;
+    }
+    let version = store_rules(db, key, owner, rules, by, request)?;
+    for person in people.into_iter().filter(|&id| id != owner) {
+        let before = rules_of(db, person)?;
+        let mut after = before.clone().unwrap_or_else(first_rules);
+        groups::adopt(&mut after.limits, &change.groups, &change.renamed, None);
+        let same = match &before {
+            Some(before) => *before == after,
+            None => after.limits.groups.is_empty(),
+        };
+        if !same {
+            store_rules(db, key, person, after, by, request)?;
+        }
+    }
+    Ok(version)
+}
+
+/// Signs and stores a version of one person's rules, as given.
+fn store_rules(
     db: &Connection,
     key: &SigningKey,
     owner: i64,
@@ -295,39 +380,6 @@ fn apply_rules(
     by: i64,
     request: Option<i64>,
 ) -> ApiResult<u64> {
-    // Removing a group lifts its limit: say so in the events.
-    let before = match db::latest_config(db, owner)? {
-        Some((_, text, _)) => Some(parse_config(&text)?),
-        None => None,
-    };
-    let removed: Vec<String> = before
-        .iter()
-        .flat_map(|c| c.limits.groups.iter())
-        .filter(|old| !rules.limits.groups.iter().any(|g| g.name == old.name))
-        .map(|g| g.name.clone())
-        .collect();
-    if !removed.is_empty() {
-        let name = |id: i64| -> rusqlite::Result<String> {
-            db.query_row("SELECT name FROM users WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-        };
-        let (who, whose) = (name(by)?, name(owner)?);
-        let after = if rules.limits.others.is_some() {
-            "its programs now count as other programs"
-        } else {
-            "its programs are no longer limited"
-        };
-        for group in removed {
-            db::add_event(
-                db,
-                None,
-                now(),
-                EventKind::Info,
-                &format!("{who} removed the group {group} from {whose}'s rules: {after}"),
-            )?;
-        }
-    }
     let version = db::highest_version(db)? + 1;
     let config = rules.into_config(version);
     let signed = sign_config(key, &config)?;
@@ -345,6 +397,69 @@ fn apply_rules(
         ],
     )?;
     Ok(version)
+}
+
+fn rules_of(db: &Connection, person: i64) -> ApiResult<Option<Rules>> {
+    Ok(match db::latest_config(db, person)? {
+        Some((_, text, _)) => Some(Rules::from(parse_config(&text)?)),
+        None => None,
+    })
+}
+
+fn people(db: &Connection) -> ApiResult<Vec<i64>> {
+    Ok(db
+        .prepare("SELECT id FROM users ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Rules for someone who has none: no night mode, no limits.
+fn first_rules() -> Rules {
+    Rules {
+        night: Schedule {
+            windows: Vec::new(),
+            warn_minutes: vec![15, 5, 1],
+            relock_seconds: 60,
+            delays: Vec::new(),
+        },
+        limits: Limits::default(),
+    }
+}
+
+/// Gives everyone the same groups, where they differ: each person's are put
+/// together, and the ones someone didn't have come without a limit. Changes
+/// nothing once they're shared.
+pub fn share_groups(db: &Connection, key: &SigningKey) -> ApiResult<()> {
+    let by: Option<i64> = db.query_row(
+        "SELECT min(id) FROM users WHERE role = 'approver'",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(by) = by else {
+        return Ok(());
+    };
+    let transaction = db.unchecked_transaction()?;
+    let mut everyone = Vec::new();
+    for person in people(db)? {
+        everyone.push((person, rules_of(db, person)?));
+    }
+    let shared = groups::together(
+        everyone
+            .iter()
+            .filter_map(|(_, rules)| rules.as_ref().map(|r| &r.limits)),
+    );
+    if shared.is_empty() {
+        return Ok(());
+    }
+    for (person, before) in everyone {
+        let mut after = before.clone().unwrap_or_else(first_rules);
+        groups::adopt(&mut after.limits, &shared, &[], None);
+        if before.as_ref() != Some(&after) {
+            store_rules(db, key, person, after, by, None)?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 /// `?user=ID`: whose rules. Without it, your own.
@@ -375,19 +490,31 @@ async fn get_config(
     })))
 }
 
+#[derive(Deserialize)]
+struct Change {
+    user: Option<i64>,
+    /// The version the change started from. Without it, the current one.
+    base: Option<i64>,
+}
+
 /// Approvers change anyone's rules directly; members ask with a request.
 async fn put_config(
     State(state): State<Shared>,
     Approver(user): Approver,
-    Query(whose): Query<Whose>,
+    Query(change): Query<Change>,
     Json(rules): Json<Rules>,
 ) -> ApiResult<Json<Value>> {
-    let owner = whose.or(&user);
-    let db = state.db();
+    let owner = change.user.unwrap_or(user.id);
+    let base = change
+        .base
+        .map_or(Base::Current, |version| Base::Version(Some(version)));
+    let mut db = state.db();
     if !db::user_exists(&db, owner)? {
         return Err(ApiError::NotFound);
     }
-    let version = apply_rules(&db, state.key(), owner, rules, user.id, None)?;
+    let transaction = db.transaction()?;
+    let version = apply_rules(&transaction, state.key(), owner, rules, base, user.id, None)?;
+    transaction.commit()?;
     Ok(Json(json!({ "version": version })))
 }
 
@@ -524,17 +651,28 @@ struct Pending {
     proposer: i64,
     /// Whose rules it changes.
     owner: i64,
+    /// Their version when it was sent.
+    base: Option<i64>,
 }
 
 fn pending_request(db: &Connection, id: i64) -> ApiResult<Pending> {
-    let found: Option<(String, String, i64, Option<i64>)> = db
+    type Row = (String, String, i64, Option<i64>, Option<i64>);
+    let found: Option<Row> = db
         .query_row(
-            "SELECT status, config_json, proposed_by, user_id FROM requests WHERE id = ?1",
+            "SELECT status, config_json, proposed_by, user_id, base_version FROM requests WHERE id = ?1",
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let (status, rules, proposer, owner) = found.ok_or(ApiError::NotFound)?;
+    let (status, rules, proposer, owner, base) = found.ok_or(ApiError::NotFound)?;
     if status != "pending" {
         return Err(ApiError::Conflict(format!(
             "this request is already {status}"
@@ -544,6 +682,7 @@ fn pending_request(db: &Connection, id: i64) -> ApiResult<Pending> {
         rules: serde_json::from_str(&rules)?,
         proposer,
         owner: owner.unwrap_or(proposer),
+        base,
     })
 }
 
@@ -595,8 +734,17 @@ async fn approve_request(
         rules,
         proposer,
         owner,
+        base,
     } = pending_request(&transaction, id)?;
-    let version = apply_rules(&transaction, state.key(), owner, rules, user.id, Some(id))?;
+    let version = apply_rules(
+        &transaction,
+        state.key(),
+        owner,
+        rules,
+        Base::Version(base),
+        user.id,
+        Some(id),
+    )?;
     transaction.execute(
         "UPDATE requests SET status = 'approved', decided_by = ?1, decided_at = ?2,
          decision_note = ?3 WHERE id = ?4",
@@ -862,17 +1010,17 @@ async fn move_device(
     // Someone without rules gets empty ones: no night windows, no limits.
     let rules = match db::latest_config(&transaction, user)? {
         Some((_, text, _)) => Rules::from(parse_config(&text)?),
-        None => Rules {
-            night: pact_core::Schedule {
-                windows: Vec::new(),
-                warn_minutes: vec![15, 5, 1],
-                relock_seconds: 60,
-                delays: Vec::new(),
-            },
-            limits: pact_core::Limits::default(),
-        },
+        None => first_rules(),
     };
-    apply_rules(&transaction, state.key(), user, rules, approver.id, None)?;
+    apply_rules(
+        &transaction,
+        state.key(),
+        user,
+        rules,
+        Base::Current,
+        approver.id,
+        None,
+    )?;
     transaction.commit()?;
     Ok(StatusCode::NO_CONTENT)
 }

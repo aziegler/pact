@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
-use pact_core::{Kind, Limits, OTHERS_GROUP, is_protected, kind_of};
+use pact_core::{Group, Kind, Limits, OTHERS_GROUP, covers, is_protected, kind_of};
 
 use crate::api::{self, AppRow, Created, Saved};
 use crate::names::use_names;
@@ -62,8 +62,8 @@ fn sorted(list: Vec<Program>, limits: &Limits) -> (Vec<(String, Vec<Program>)>, 
 }
 
 /// `rows` already filtered to the days and devices wanted. With `per_day`,
-/// also shows on how many days each was used. With `add_for`, programs in no
-/// group can be added to one of that person's groups.
+/// also shows on how many days each was used. With `add_for`, each has a menu
+/// to put it in a group, through that person's rules.
 #[component]
 pub fn ProgramList(
     title: String,
@@ -121,7 +121,15 @@ pub fn ProgramList(
                     }
                     ul { class: "programs",
                         for program in programs {
-                            ProgramRow { key: "{program.name}", program, top, per_day }
+                            ProgramRow {
+                                key: "{program.name}",
+                                program,
+                                top,
+                                per_day,
+                                add: add_for.map(|user| (user, group_names.clone())),
+                                current: group.clone(),
+                                on_changed,
+                            }
                         }
                     }
                 }
@@ -140,7 +148,7 @@ pub fn ProgramList(
                                 top,
                                 per_day,
                                 add: add_for
-                                    .filter(|_| !group_names.is_empty() && !is_protected(&program.name))
+                                    .filter(|_| !is_protected(&program.name))
                                     .map(|user| (user, group_names.clone())),
                                 on_changed,
                             }
@@ -164,9 +172,12 @@ fn ProgramRow(
     program: Program,
     top: u64,
     per_day: bool,
-    /// Whose groups it can be added to, and their names.
+    /// Through whose rules it can change groups, and the groups' names.
     #[props(default)]
     add: Option<(i64, Vec<String>)>,
+    /// The group it's in.
+    #[props(default)]
+    current: Option<String>,
     #[props(default)] on_changed: EventHandler<()>,
 ) -> Element {
     let kind = kind_of(&program.name);
@@ -197,7 +208,7 @@ fn ProgramRow(
                 }
             }
             if let Some((user, groups)) = add {
-                AddToGroup { program: program.name.clone(), user, groups, on_changed }
+                GroupMenu { program: program.name.clone(), user, groups, current, on_changed }
             }
         }
     }
@@ -258,86 +269,195 @@ pub fn KindIcon(kind: Kind) -> Element {
     }
 }
 
-/// Adds a program to one of someone's groups: saved straight away by an
-/// approver, sent as a request by a member changing their own rules.
+/// The menu's choices besides the groups; no group can have these names.
+const NEW_GROUP: &str = "\u{1f}new";
+const NO_GROUP: &str = "\u{1f}none";
+
+/// Puts `program` in the group `to`, or in none, taking it out of the
+/// others. A group that doesn't exist yet is made, without a limit.
+fn put_in_group(limits: &mut Limits, program: &str, to: Option<&str>) -> Result<(), String> {
+    for group in &mut limits.groups {
+        if Some(group.name.as_str()) == to || !group.matches(program) {
+            continue;
+        }
+        group.apps.retain(|app| !covers(app, program));
+        if group.apps.is_empty() {
+            return Err(format!(
+                "It's the only program in {}: remove that group under Rules instead.",
+                group.name
+            ));
+        }
+    }
+    let Some(to) = to else {
+        return Ok(());
+    };
+    match limits.groups.iter_mut().find(|g| g.name == to) {
+        Some(group) if group.matches(program) => {}
+        Some(group) => group.apps.push(program.to_owned()),
+        None => limits
+            .groups
+            .push(Group::unlimited(to, vec![program.to_owned()])),
+    }
+    Ok(())
+}
+
+/// A menu that puts a program in a group as soon as one is chosen: saved
+/// straight away by an approver, sent as a request by a member changing
+/// their own rules. Groups are shared, so it's for everyone.
 #[component]
-fn AddToGroup(
+fn GroupMenu(
     program: String,
     user: i64,
     groups: Vec<String>,
+    /// The group it's in now.
+    current: Option<String>,
     on_changed: EventHandler<()>,
 ) -> Element {
     let approver = use_me().is_approver();
-    let mut open = use_signal(|| false);
-    let mut chosen = use_signal(|| groups.first().cloned().unwrap_or_default());
+    let names = use_names();
+    let mut naming = use_signal(|| false);
+    let mut new_name = use_signal(String::new);
     let mut message = use_signal(|| None::<(bool, String)>);
     let mut busy = use_signal(|| false);
+    // Rebuilds the menu after a choice, so it shows its title again.
+    let mut round = use_signal(|| 0u32);
 
-    if !open() {
-        return rsx! {
-            div { class: "add-to-group",
-                button { class: "link", onclick: move |_| open.set(true), "Add to a group…" }
-                if let Some((ok, text)) = message() {
-                    span { class: if ok { "success" } else { "error" }, "{text}" }
-                }
-            }
-        };
-    }
-    let add = move |_| {
+    let label = names.label(&program);
+    let save = use_callback(move |to: Option<String>| {
         let program = program.clone();
-        async move {
+        let label = label.clone();
+        spawn(async move {
             busy.set(true);
-            let group = chosen();
-            let result = async {
-                let mut rules = api::config_of(user)
-                    .await?
-                    .ok_or_else(|| api::ApiError::Message("no rules yet".into()))?
-                    .rules;
-                let Some(target) = rules.limits.groups.iter_mut().find(|g| g.name == group) else {
-                    return Err(api::ApiError::Message(format!("{group} no longer exists")));
+            let result: api::ApiResult<String> = async {
+                let (base, mut rules) = match api::config_of(user).await? {
+                    Some(c) => (format!("&base={}", c.version), c.rules),
+                    None => (String::new(), super::rules::starting_rules()),
                 };
-                if !target.matches(&program) {
-                    target.apps.push(program.clone());
-                }
+                put_in_group(&mut rules.limits, &program, to.as_deref())
+                    .map_err(api::ApiError::Message)?;
+                let what = match &to {
+                    Some(group) => format!("{label} to {group}"),
+                    None => format!("{label} out of its group"),
+                };
                 if approver {
-                    api::put::<_, Saved>(&format!("/api/config?user={user}"), &rules).await?;
-                    Ok(format!("Added to {group}."))
+                    let path = format!("/api/config?user={user}{base}");
+                    api::put::<_, Saved>(&path, &rules).await?;
+                    Ok(format!("Moved {what}."))
                 } else {
                     let body = serde_json::json!({
                         "rules": rules,
-                        "note": format!("Add {program} to {group}"),
+                        "note": format!("Move {what}"),
                     });
                     api::post::<_, Created>("/api/requests", &body).await?;
-                    Ok(format!("Asked to add it to {group}."))
+                    Ok(format!("Asked to move {what}."))
                 }
             }
             .await;
             busy.set(false);
             match result {
                 Ok(text) => {
-                    open.set(false);
+                    naming.set(false);
+                    new_name.set(String::new());
                     message.set(Some((true, text)));
-                    on_changed.call(());
+                    if approver {
+                        on_changed.call(());
+                    }
                 }
                 Err(e) => message.set(Some((false, e.to_string()))),
             }
-        }
+        });
+    });
+    let title = match (&current, approver) {
+        (Some(_), true) => "Move…",
+        (Some(_), false) => "Ask to move…",
+        (None, true) => "Add to a group…",
+        (None, false) => "Ask to add to a group…",
     };
+    let others: Vec<String> = groups
+        .into_iter()
+        .filter(|name| Some(name) != current.as_ref())
+        .collect();
     rsx! {
         div { class: "add-to-group",
-            select {
-                onchange: move |e| chosen.set(e.value()),
-                for name in groups.iter() {
-                    option { key: "{name}", value: "{name}", selected: *name == chosen(), "{name}" }
+            if naming() {
+                form {
+                    onsubmit: move |e: FormEvent| {
+                        e.prevent_default();
+                        let name = new_name().trim().to_owned();
+                        if !name.is_empty() {
+                            save.call(Some(name));
+                        }
+                    },
+                    input {
+                        placeholder: "Name of the new group",
+                        "aria-label": "Name of the new group",
+                        autofocus: true,
+                        value: "{new_name}",
+                        oninput: move |e| new_name.set(e.value()),
+                    }
+                    button {
+                        class: "primary",
+                        disabled: busy() || new_name().trim().is_empty(),
+                        if approver { "Create" } else { "Ask" }
+                    }
+                    button { r#type: "button", class: "link", onclick: move |_| naming.set(false), "Cancel" }
+                }
+            } else {
+                // A keyed list of one: a new key is a new menu.
+                for key in [round()] {
+                    select {
+                        key: "{key}",
+                        "aria-label": title,
+                        disabled: busy(),
+                        onchange: move |e| {
+                            round += 1;
+                            message.set(None);
+                            match e.value().as_str() {
+                                "" => {}
+                                NEW_GROUP => naming.set(true),
+                                NO_GROUP => save.call(None),
+                                name => save.call(Some(name.to_owned())),
+                            }
+                        },
+                        option { value: "", selected: true, "{title}" }
+                        for name in others.iter() {
+                            option { key: "{name}", value: "{name}", "{name}" }
+                        }
+                        option { value: NEW_GROUP, "New group…" }
+                        if current.is_some() {
+                            option { value: NO_GROUP, "No group" }
+                        }
+                    }
                 }
             }
-            button { class: "primary", disabled: busy(), onclick: add,
-                if approver { "Add" } else { "Ask to add" }
-            }
-            button { class: "link", onclick: move |_| open.set(false), "Cancel" }
-            if let Some((false, text)) = message() {
-                span { class: "error", "{text}" }
+            if let Some((ok, text)) = message() {
+                span { class: if ok { "success small" } else { "error small" }, "{text}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_in_one_group_at_a_time() {
+        let mut limits = Limits::default();
+        put_in_group(&mut limits, "a.exe", Some("Games")).unwrap();
+        put_in_group(&mut limits, "b.exe", Some("Games")).unwrap();
+        assert!(limits.groups[0].is_unlimited());
+
+        put_in_group(&mut limits, "B.exe", Some("Video")).unwrap();
+        assert_eq!(limits.groups[0].apps, ["a.exe"]);
+        assert_eq!(limits.groups[1].apps, ["B.exe"]);
+
+        // Choosing the group it's in changes nothing.
+        let before = limits.clone();
+        put_in_group(&mut limits, "a.exe", Some("Games")).unwrap();
+        assert_eq!(limits, before);
+
+        // A group can't be left empty.
+        assert!(put_in_group(&mut limits, "a.exe", None).is_err());
     }
 }

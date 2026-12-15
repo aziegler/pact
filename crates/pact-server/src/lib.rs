@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod groups;
 pub mod limit_page;
 pub mod push;
 pub mod throttle;
@@ -46,6 +47,10 @@ impl AppState {
         deliver: push::Deliver,
     ) -> rusqlite::Result<Shared> {
         let push = Push::load_or_create(&db, deliver)?;
+        // Households from before groups were shared, or with someone new.
+        if let Err(error) = api::share_groups(&db, &key) {
+            eprintln!("couldn't share the groups between people: {error:?}");
+        }
         Ok(Arc::new(AppState {
             db: Mutex::new(db),
             key,

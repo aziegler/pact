@@ -458,10 +458,10 @@ fn today_items(limits: &Limits, used: &BTreeMap<String, u64>) -> Vec<(String, u6
                 g.name.clone(),
                 used.get(&g.name).copied().unwrap_or(0),
                 // With sessions, the day is all of them.
-                Some(match g.sessions {
-                    Some(s) => s.per_day.saturating_mul(s.minutes),
-                    None => g.daily_minutes,
-                }),
+                match g.sessions {
+                    Some(s) => Some(s.per_day.saturating_mul(s.minutes)),
+                    None => (!g.is_unlimited()).then_some(g.daily_minutes),
+                },
             )
         })
         .collect();

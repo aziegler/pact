@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use pact_core::Limits;
+use pact_core::{Limits, NO_LIMIT};
 use serde_json::Value;
 
 pub fn now() -> i64 {
@@ -150,6 +150,12 @@ fn flatten(value: &Value, path: &str, out: &mut BTreeMap<String, String>) {
                     None => flatten(item, &join(path, &(index + 1).to_string()), out),
                 }
             }
+        }
+        // A whole day's minutes are no limit.
+        Value::Number(n)
+            if path.ends_with("daily minutes") && n.as_u64() == Some(NO_LIMIT.into()) =>
+        {
+            out.insert(path.to_owned(), "no limit".to_owned());
         }
         other => {
             out.insert(path.to_owned(), scalar(other));

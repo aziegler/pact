@@ -27,6 +27,11 @@ pub struct Names {
 }
 
 impl Names {
+    /// Every raw name a device ever recorded.
+    pub fn recorded(&self) -> Vec<String> {
+        self.recorded.read().clone()
+    }
+
     /// The name to show for `raw`.
     pub fn label(&self, raw: &str) -> String {
         let given = self.given.read();

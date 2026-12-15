@@ -4,8 +4,8 @@
 use chrono::{NaiveTime, Weekday};
 use dioxus::prelude::*;
 use pact_core::{
-    Counting, DayRule, Group, Limits, NightWindow, OTHERS_GROUP, Others, Rules as RuleSet,
-    Schedule, Sessions,
+    Counting, DayRule, Group, Limits, NO_LIMIT, NightWindow, OTHERS_GROUP, Others,
+    Rules as RuleSet, Schedule, Sessions, is_protected,
 };
 
 use crate::api::{self, Allowance, ConfigVersion, Created, Device, Saved};
@@ -22,7 +22,7 @@ const WEEK: [Weekday; 7] = [
     Weekday::Sun,
 ];
 
-fn starting_rules() -> RuleSet {
+pub(super) fn starting_rules() -> RuleSet {
     RuleSet {
         night: Schedule {
             windows: vec![],
@@ -114,7 +114,10 @@ fn Editor(
             busy.set(true);
             let rules = draft();
             let result = if approver {
-                api::put::<_, Saved>(&format!("/api/config?user={user}"), &rules)
+                // From which version, so groups changed elsewhere meanwhile
+                // aren't undone.
+                let base = version.map(|v| format!("&base={v}")).unwrap_or_default();
+                api::put::<_, Saved>(&format!("/api/config?user={user}{base}"), &rules)
                     .await
                     .map(|saved| {
                         format!(
@@ -342,7 +345,9 @@ fn BudgetSection(limits: Limits, draft: Signal<RuleSet>) -> Element {
     rsx! {
         section { class: "card",
             h2 { "Daily budgets" }
-            p { class: "muted", "Apps in a group share one daily allowance. Program names are as Task Manager's Details tab shows them." }
+            p { class: "muted",
+                "Apps in a group share one daily allowance. Groups, with their names and programs, are the same for everyone; the limits here are only this person's."
+             }
             div { class: "fields",
                 label { "New day starts at"
                     TimeField { value: limits.day_starts, on_change: move |t| draft.write().limits.day_starts = t }
@@ -451,6 +456,36 @@ fn minutes_text(minutes: u32) -> String {
     }
 }
 
+/// The choice in a "Limit" menu.
+fn limit_kind(daily_minutes: u32, sessions: Option<Sessions>) -> &'static str {
+    match sessions {
+        Some(_) => "sessions",
+        None if daily_minutes >= NO_LIMIT => "none",
+        None => "daily",
+    }
+}
+
+/// What that choice starts from, coming from `daily_minutes` a day.
+fn limit_of_kind(kind: &str, daily_minutes: u32) -> (u32, Option<Sessions>) {
+    let daily = if daily_minutes >= NO_LIMIT {
+        60
+    } else {
+        daily_minutes
+    };
+    match kind {
+        "none" => (NO_LIMIT, None),
+        "sessions" => (
+            daily,
+            Some(Sessions {
+                per_day: 3,
+                minutes: (daily / 3).max(1),
+                break_minutes: 60,
+            }),
+        ),
+        _ => (daily, None),
+    }
+}
+
 fn limit_text(daily_minutes: u32, sessions: Option<Sessions>) -> String {
     match sessions {
         Some(s) => format!(
@@ -460,6 +495,7 @@ fn limit_text(daily_minutes: u32, sessions: Option<Sessions>) -> String {
             minutes_text(s.break_minutes)
         ),
         None if daily_minutes == 0 => "blocked".to_owned(),
+        None if daily_minutes >= NO_LIMIT => "no limit".to_owned(),
         None => format!("{} a day", minutes_text(daily_minutes)),
     }
 }
@@ -607,8 +643,9 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                         class: "modal card",
                         role: "dialog",
                         onclick: move |e| e.stop_propagation(),
-                        h3 { "Remove the group {name}?" }
+                        h3 { "Remove the group {name} for everyone?" }
                         p { "{after}" }
+                        p { "To keep the group without limiting this person, choose “No limit” instead." }
                         p { class: "muted small", "Once saved, this is recorded in the events." }
                         div { class: "buttons",
                             button {
@@ -640,16 +677,13 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                 }
                 label { "Limit"
                     select {
-                        value: if group.sessions.is_some() { "sessions" } else { "daily" },
+                        value: limit_kind(group.daily_minutes, group.sessions),
                         onchange: move |e| {
                             let mut rules = draft.write();
                             let g = &mut rules.limits.groups[index];
-                            g.sessions = (e.value() == "sessions").then(|| Sessions {
-                                per_day: 3,
-                                minutes: (g.daily_minutes / 3).clamp(1, 24 * 60),
-                                break_minutes: 60,
-                            });
+                            (g.daily_minutes, g.sessions) = limit_of_kind(&e.value(), g.daily_minutes);
                         },
+                        option { value: "none", "No limit, only count" }
                         option { value: "daily", "Minutes a day" }
                         option { value: "sessions", "Sessions with breaks" }
                     }
@@ -685,7 +719,7 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                             },
                         }
                     }
-                } else {
+                } else if !group.is_unlimited() {
                     label { "Minutes a day"
                         NumberField { value: group.daily_minutes, on_change: move |n| draft.write().limits.groups[index].daily_minutes = n }
                     }
@@ -727,6 +761,7 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
                     },
                 }
             }
+            PickProgram { index, draft }
             {
                 // What the raw names stand for, where the dashboard names them.
                 let names: crate::names::Names = consume_context();
@@ -747,6 +782,44 @@ fn GroupCard(index: usize, group: Group, others_limited: bool, draft: Signal<Rul
             BreakCloses { index, group: group.clone(), others_limited, draft }
             DayRules { index, group: group.clone(), draft }
             button { class: "link danger", onclick: move |_| confirming.set(true), "Remove this group" }
+        }
+    }
+}
+
+/// Adds a program devices have recorded, by its readable name.
+#[component]
+fn PickProgram(index: usize, draft: Signal<RuleSet>) -> Element {
+    let names: crate::names::Names = consume_context();
+    let mut choices: Vec<(String, String)> = {
+        let rules = draft.read();
+        names
+            .recorded()
+            .into_iter()
+            .filter(|raw| rules.limits.group_of(raw).is_none() && !is_protected(raw))
+            .map(|raw| (names.label(&raw), raw))
+            .collect()
+    };
+    if choices.is_empty() {
+        return rsx! {};
+    }
+    choices.sort_by_key(|(label, _)| label.to_lowercase());
+    rsx! {
+        label { "Add a program seen on a device"
+            select {
+                value: "",
+                onchange: move |e| {
+                    let raw = e.value();
+                    if !raw.is_empty() {
+                        draft.write().limits.groups[index].apps.push(raw);
+                    }
+                },
+                option { value: "", selected: true, "Choose a program…" }
+                for (label, raw) in choices {
+                    option { key: "{raw}", value: "{raw}",
+                        if label == raw { "{raw}" } else { "{label} ({raw})" }
+                    }
+                }
+            }
         }
     }
 }
@@ -909,17 +982,12 @@ fn DayRuleRow(
             div { class: "fields",
                 label { "Limit"
                     select {
-                        value: if rule.sessions.is_some() { "sessions" } else { "daily" },
+                        value: limit_kind(rule.daily_minutes, rule.sessions),
                         onchange: move |e| {
-                            let sessions = e.value() == "sessions";
-                            edit(&|r| {
-                                r.sessions = sessions.then(|| Sessions {
-                                    per_day: 3,
-                                    minutes: (r.daily_minutes / 3).clamp(1, 24 * 60),
-                                    break_minutes: 60,
-                                });
-                            });
+                            let kind = e.value();
+                            edit(&|r| (r.daily_minutes, r.sessions) = limit_of_kind(&kind, r.daily_minutes));
                         },
+                        option { value: "none", "No limit, only count" }
                         option { value: "daily", "Minutes a day" }
                         option { value: "sessions", "Sessions with breaks" }
                     }
@@ -943,7 +1011,7 @@ fn DayRuleRow(
                             on_change: move |n| edit(&|r| if let Some(s) = r.sessions.as_mut() { s.break_minutes = n }),
                         }
                     }
-                } else {
+                } else if rule.daily_minutes < NO_LIMIT {
                     label { "Minutes a day"
                         NumberField { value: rule.daily_minutes, on_change: move |n| edit(&|r| r.daily_minutes = n) }
                     }

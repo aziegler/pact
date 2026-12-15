@@ -122,6 +122,14 @@ pub fn status_text(paths: &Paths, key: &VerifyingKey) -> String {
             ));
             continue;
         }
+        if group.is_unlimited() {
+            line(format!(
+                "  {:<16} {:>3} minutes, no limit{shared}",
+                group.name,
+                used / 60
+            ));
+            continue;
+        }
         line(format!(
             "  {:<16} {:>3} of {}{more} minutes{shared}",
             group.name,

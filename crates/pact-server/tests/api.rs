@@ -212,16 +212,16 @@ async fn approver_config_is_signed_and_versioned() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], 1);
-    // Someone else's rules: versions count across people.
+    // Version 2 gave him the same groups. Versions count across people.
     let (_, body, _) = t
         .call("PUT", "/api/config?user=2", Some(&parent), Some(rules(90)))
         .await;
-    assert_eq!(body["version"], 2);
+    assert_eq!(body["version"], 3);
 
     let him = t.login("him").await;
     let (status, body, _) = t.call("GET", "/api/config", Some(&him), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["version"], 2);
+    assert_eq!(body["version"], 3);
     assert_eq!(body["user"], 2);
     assert_eq!(body["rules"]["limits"]["groups"][0]["daily_minutes"], 90);
     // Everyone sees everyone's.
@@ -229,7 +229,7 @@ async fn approver_config_is_signed_and_versioned() {
     assert_eq!(body["rules"]["limits"]["groups"][0]["daily_minutes"], 60);
 
     let (_, history, _) = t.call("GET", "/api/configs", Some(&him), None).await;
-    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history.as_array().unwrap().len(), 3);
     assert_eq!(history[0]["created_by"], "parent");
     assert_eq!(history[0]["user"], "him");
     let (_, history, _) = t.call("GET", "/api/configs?user=1", Some(&him), None).await;
@@ -309,7 +309,7 @@ async fn a_member_request_applies_only_once_approved() {
         .call("POST", &approve, Some(&parent), Some(json!({"note": "ok"})))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["version"], 2);
+    assert_eq!(body["version"], 3);
 
     let (_, config, _) = t.call("GET", "/api/config", Some(&him), None).await;
     assert_eq!(config["rules"]["limits"]["groups"][0]["daily_minutes"], 120);
@@ -1249,9 +1249,9 @@ async fn devices_follow_their_persons_rules_and_share_only_their_budgets() {
     let t = Test::new();
     let parent = t.login("parent").await;
     t.call("PUT", "/api/config", Some(&parent), Some(rules(60)))
-        .await; // version 1, the parent's
+        .await; // version 1, the parent's, and 2, his with the same group
     t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(120)))
-        .await; // version 2, his
+        .await; // version 3, his
 
     let add = |name: &'static str, user: i64| {
         let t = &t;
@@ -1288,7 +1288,7 @@ async fn devices_follow_their_persons_rules_and_share_only_their_budgets() {
     };
     assert_eq!(fetch(her_laptop.clone()).await.version, 1);
     let his = fetch(his_pc.clone()).await;
-    assert_eq!(his.version, 2);
+    assert_eq!(his.version, 3);
     assert_eq!(his.limits.groups[0].daily_minutes, 120);
 
     // Shared budgets: only his own devices count for his phone.
@@ -1332,11 +1332,11 @@ async fn devices_follow_their_persons_rules_and_share_only_their_budgets() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, body, _) = t
-        .call("GET", "/api/device/config?have=2", Some(&his_pc), None)
+        .call("GET", "/api/device/config?have=3", Some(&his_pc), None)
         .await;
     assert_eq!(status, StatusCode::OK);
     let moved = verify_config(&t.public, &body.to_string()).unwrap();
-    assert_eq!(moved.version, 3);
+    assert_eq!(moved.version, 4);
     assert_eq!(moved.limits.groups[0].daily_minutes, 60);
     let answer = report(his_phone.clone(), 60).await;
     assert!(answer["others"]["seconds"]["Games"].is_null(), "{answer}");
@@ -1568,6 +1568,107 @@ async fn members_take_more_time_from_their_daily_allowance() {
 }
 
 #[tokio::test]
+async fn groups_are_shared_but_limits_are_each_persons() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let groups = async |user: i64| {
+        let path = format!("/api/config?user={user}");
+        let (_, body, _) = t.call("GET", &path, Some(&parent), None).await;
+        (
+            body["version"].as_i64().unwrap(),
+            body["rules"]["limits"]["groups"].clone(),
+        )
+    };
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(60)))
+        .await;
+    // Hers has the group too, only counted.
+    let (_, hers) = groups(1).await;
+    assert_eq!(hers[0]["name"], "Games");
+    assert_eq!(hers[0]["apps"], json!(["Game.exe"]));
+    assert_eq!(hers[0]["daily_minutes"], pact_core::NO_LIMIT);
+
+    // He asks for a program to be added, from the rules as they are now.
+    let mut his = rules(60);
+    his["limits"]["groups"][0]["apps"] = json!(["Game.exe", "his.exe"]);
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/requests",
+            Some(&him),
+            Some(json!({"rules": his})),
+        )
+        .await;
+    let request = body["id"].as_i64().unwrap();
+
+    // Meanwhile she renames the group and adds another program, on her side.
+    let (version, _) = groups(1).await;
+    let mut mine = rules(45);
+    mine["limits"]["groups"] = json!([
+        {"name": "Play", "apps": ["Game.exe", "hers.exe"], "daily_minutes": 45},
+    ]);
+    let path = format!("/api/config?base={version}");
+    let (status, _, _) = t.call("PUT", &path, Some(&parent), Some(mine)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, his) = groups(2).await;
+    assert_eq!(his[0]["name"], "Play");
+    assert_eq!(his[0]["daily_minutes"], 60, "his limit is his own");
+
+    // Approving his older request adds to that, undoing nothing.
+    let path = format!("/api/requests/{request}/approve");
+    let (status, _, _) = t.call("POST", &path, Some(&parent), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    for (user, minutes) in [(1, 45), (2, 60)] {
+        let (_, groups) = groups(user).await;
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["name"], "Play");
+        assert_eq!(
+            groups[0]["apps"],
+            json!(["Game.exe", "hers.exe", "his.exe"])
+        );
+        assert_eq!(groups[0]["daily_minutes"], minutes);
+    }
+
+    // A change of limits only is for one person.
+    let (before, _) = groups(1).await;
+    let (_, mut his) = groups(2).await;
+    his[0]["daily_minutes"] = json!(10);
+    let mut change = rules(10);
+    change["limits"]["groups"] = his;
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(change))
+        .await;
+    assert_eq!(groups(1).await.0, before);
+
+    // Someone new gets the groups too.
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/users",
+            Some(&parent),
+            Some(json!({"name": "new", "password": PASSWORD, "role": "member"})),
+        )
+        .await;
+    let (_, theirs) = groups(body["id"].as_i64().unwrap()).await;
+    assert_eq!(theirs[0]["name"], "Play");
+}
+
+#[tokio::test]
+async fn groups_from_before_they_were_shared_are_shared_once() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    t.call("PUT", "/api/config?user=2", Some(&parent), Some(rules(60)))
+        .await;
+    let db = t.state.db();
+    db.execute("DELETE FROM configs WHERE user_id = 1", [])
+        .unwrap();
+    pact_server::api::share_groups(&db, t.state.key()).unwrap();
+    let (version, text, _) = db::latest_config(&db, 1).unwrap().unwrap();
+    assert!(text.contains("Game.exe"), "{text}");
+    pact_server::api::share_groups(&db, t.state.key()).unwrap();
+    assert_eq!(db::highest_version(&db).unwrap(), version);
+}
+
+#[tokio::test]
 async fn removing_a_group_is_logged() {
     let t = Test::new();
     let parent = t.login("parent").await;
@@ -1584,7 +1685,7 @@ async fn removing_a_group_is_logged() {
         .await;
     assert_eq!(
         events[0]["message"],
-        "parent removed the group Games from him's rules: its programs are no longer limited"
+        "parent removed the group Games for everyone: its programs no longer have a limit of their own"
     );
     assert!(events[0]["device"].is_null());
 }
