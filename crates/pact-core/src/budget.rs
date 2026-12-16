@@ -913,20 +913,28 @@ impl Ledger {
         } else {
             0
         };
-        let extra = self.extra(&group.name).saturating_sub(state.extra_base);
-        let less = self.less(&group.name).saturating_sub(state.less_base);
-        let limit = (base + extra).saturating_sub(less);
+        let given = self.given_since(&group.name, state);
+        let limit = base.saturating_add_signed(given);
         let close = (base + grace)
-            .saturating_sub(less.saturating_sub(extra))
+            .saturating_add_signed(given.min(0))
             .max(limit);
         (limit, close)
     }
 
-    /// More time given since the last session ended, net of time taken away.
+    /// Seconds given since the last session ended, below zero when more was
+    /// taken away. Devices get the day's total, where time taken away lowers
+    /// what was given: it can drop below what earlier sessions had, and time
+    /// given after that must still count in full.
+    fn given_since(&self, group: &str, state: &Session) -> i64 {
+        let net = |given: u64, taken: u64| {
+            i64::try_from(given).unwrap_or(i64::MAX) - i64::try_from(taken).unwrap_or(i64::MAX)
+        };
+        net(self.extra(group), self.less(group)) - net(state.extra_base, state.less_base)
+    }
+
+    /// More time to use in an extra session, given while the apps are closed.
     fn pending(&self, group: &str, state: &Session) -> u64 {
-        let extra = self.extra(group).saturating_sub(state.extra_base);
-        let less = self.less(group).saturating_sub(state.less_base);
-        extra.saturating_sub(less)
+        u64::try_from(self.given_since(group, state)).unwrap_or(0)
     }
 
     /// Whether the next regular session may begin: the break is over and
@@ -1715,6 +1723,51 @@ mod tests {
             ledger.review(&l, &active(&["Games"]), later).closed,
             vec!["Games".to_owned()]
         );
+    }
+
+    #[test]
+    fn time_given_in_a_later_session_counts_after_some_was_taken_away() {
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(5));
+        let give = |ledger: &mut Ledger, minutes_given: u64, minutes_taken: u64| {
+            ledger.set_extra([("Games".to_owned(), minutes(minutes_given))].into());
+            ledger.set_less([("Games".to_owned(), minutes(minutes_taken))].into());
+        };
+        let bounds = |ledger: &Ledger| {
+            let group = &l.groups[0];
+            let (limit, close) =
+                ledger.session_bounds(group, group.sessions.unwrap(), &ledger.session("Games"));
+            (limit / 60, close / 60)
+        };
+        // The first session is given 30 minutes and uses them all.
+        give(&mut ledger, 30, 0);
+        ledger.sessions.insert(
+            "Games".to_owned(),
+            Session {
+                number: 1,
+                used: minutes(60),
+                ended: Some(0),
+                extra_base: minutes(30),
+                ..Session::default()
+            },
+        );
+        // 10 minutes less during the break: 20 for the day. The apps stay
+        // closed, and the next session is 10 minutes shorter.
+        give(&mut ledger, 20, 0);
+        assert_eq!(ledger.break_until(&l, "Games", 60), Some(Some(3600)));
+        ledger.track_sessions(&l, &active(&["Games"]), 60, 3600);
+        assert_eq!(ledger.session("Games").number, 2);
+        assert_eq!(bounds(&ledger), (20, 35));
+        // Each 15 minutes given then counts in full, from the first.
+        give(&mut ledger, 35, 0);
+        assert_eq!(bounds(&ledger), (35, 45));
+        give(&mut ledger, 50, 0);
+        assert_eq!(bounds(&ledger), (50, 50));
+        // Also when more was taken away than given over the day.
+        give(&mut ledger, 0, 5);
+        assert_eq!(bounds(&ledger), (0, 10));
+        give(&mut ledger, 10, 0);
+        assert_eq!(bounds(&ledger), (10, 25));
     }
 
     #[test]

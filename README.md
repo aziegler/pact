@@ -201,7 +201,8 @@ it). Given while the apps are closed, during a break or after the last
 session, it opens an extra session of just that time, straight away and with
 no time to finish, followed by a new break; extra sessions don't count among
 the day's sessions. Given during a break but used only once it's over, it
-makes the next session that much longer. Sessions are shared
+makes the next session that much longer. Time taken away shortens the
+running session or, during a break, the next one. Sessions are shared
 by the person's devices, through the server: a break on the PC holds on the
 phone. Devices from before sessions refuse rules that use them, until they
 update.
