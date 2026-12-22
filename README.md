@@ -243,9 +243,10 @@ How it behaves:
   (their Rules page, "More time"). The member then gives themselves time
   from it on Today, for the current day only, and approvers get a
   notification each time. Time an approver gives doesn't use the
-  allowance. Time taken for a group in the hour before night mode also moves
-  night mode back as much, without using the allowance twice: it's listed
-  as "along with the Games time".
+  allowance. When time taken for a group would run into night mode, if used
+  straight away (or when its next session opens), night mode moves back by
+  that overlap, at most the time taken, without using the allowance twice:
+  it's listed as "along with the Games time".
 - Limit notifications have a **More time…** button (on browsers that show
   buttons; elsewhere tapping the notification does the same): it opens
   Today for that person with the group's choices ready.

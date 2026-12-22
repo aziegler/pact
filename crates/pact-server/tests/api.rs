@@ -1478,7 +1478,7 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
 }
 
 #[tokio::test]
-async fn time_taken_just_before_night_mode_moves_it_along_once() {
+async fn time_taken_that_runs_into_night_mode_moves_it_along_once() {
     let t = Test::new();
     let parent = t.login("parent").await;
     let him = t.login("him").await;
@@ -1530,7 +1530,8 @@ async fn time_taken_just_before_night_mode_moves_it_along_once() {
             .1
     };
 
-    // Night mode is 3 hours away: only Games gets the time.
+    // Night mode is 3 hours away, and Games' 60 + 15 minutes end long before:
+    // only Games gets the time.
     t.call(
         "PUT",
         "/api/config?user=2",
@@ -1545,7 +1546,8 @@ async fn time_taken_just_before_night_mode_moves_it_along_once() {
     assert_eq!(answer["taken"]["grants"][0]["group"], "Games");
     assert_eq!(answer["taken"]["grants"][0]["seconds"], 900);
 
-    // 30 minutes away: night mode moves along, from the same allowance.
+    // 30 minutes away: the 60 + 35 minutes would run well into it, so night
+    // mode moves along by the 20 taken, from the same allowance.
     t.call(
         "PUT",
         "/api/config?user=2",
@@ -1562,6 +1564,22 @@ async fn time_taken_just_before_night_mode_moves_it_along_once() {
     assert_eq!(answer["taken"]["grants"].as_array().unwrap().len(), 2);
     let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
     assert_eq!(allowance["used_minutes"], 35);
+
+    // 100 minutes away, 20 of them already moved: Games' 60 + 45 minutes end
+    // about 5 minutes into it, so only those.
+    t.call(
+        "PUT",
+        "/api/config?user=2",
+        Some(&parent),
+        Some(night_in(80)),
+    )
+    .await;
+    take(10).await;
+    let night = report().await["extra"]["seconds"]["Night mode"]
+        .as_i64()
+        .unwrap();
+    // The night's start is given to the minute.
+    assert!((1500..=1560).contains(&night), "{night}");
 }
 
 #[tokio::test]

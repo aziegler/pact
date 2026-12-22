@@ -729,18 +729,7 @@ impl Ledger {
             }
             let used = self.used(&group.name);
             let in_use = active.contains(&group.name);
-            let extra = self.extra(&group.name);
-            let less = self.less(&group.name);
-            // Today's limit, with time given and taken away.
-            let limit = (group.limit_seconds() + extra).saturating_sub(less);
-            // Time to finish comes once, after the daily limit, and counts as
-            // used. More time extends the day from the limit: it doesn't add
-            // another time to finish, and never ends sooner than the first.
-            // Less time brings both closer.
-            let close = group
-                .close_seconds()
-                .saturating_sub(less.saturating_sub(extra))
-                .max(limit);
+            let (limit, close) = self.daily_bounds(group);
 
             if used >= limit {
                 if in_use && self.announced.insert(group.name.clone()) {
@@ -916,6 +905,69 @@ impl Ledger {
             return None;
         }
         Some(self.next_start(rule, &state, ended))
+    }
+
+    /// Seconds of a group's daily limit and of when its apps close, with the
+    /// time given and taken away today.
+    fn daily_bounds(&self, group: &Group) -> (u64, u64) {
+        let extra = self.extra(&group.name);
+        let less = self.less(&group.name);
+        let limit = (group.limit_seconds() + extra).saturating_sub(less);
+        // Time to finish comes once, after the daily limit, and counts as
+        // used. More time extends the day from the limit: it doesn't add
+        // another time to finish, and never ends sooner than the first.
+        // Less time brings both closer.
+        let close = group
+            .close_seconds()
+            .saturating_sub(less.saturating_sub(extra))
+            .max(limit);
+        (limit, close)
+    }
+
+    /// When the group's apps would close, as Unix time, if used without a
+    /// pause from `now` or from when they open again. None for a group with
+    /// no limit, or closed for the rest of the day.
+    pub fn playable_until(&self, limits: &Limits, group: &str, now: i64) -> Option<i64> {
+        let g = limits.groups.iter().find(|g| g.name == group)?;
+        let seconds = |s: u64| i64::try_from(s).unwrap_or(i64::MAX);
+        let Some(rule) = g.sessions else {
+            if g.is_unlimited() {
+                return None;
+            }
+            let (_, close) = self.daily_bounds(g);
+            return Some(now + seconds(close.saturating_sub(self.used(group))));
+        };
+        let state = self.session(group);
+        let regular = |state: &Session| Session {
+            number: state.number + 1,
+            extra_only: false,
+            used: 0,
+            ended: None,
+            ..*state
+        };
+        let length = |state: &Session| seconds(self.session_bounds(g, rule, state).1);
+        if state.begun() == 0 {
+            return Some(now + length(&regular(&state)));
+        }
+        let Some(ended) = state.ended else {
+            let (_, close) = self.session_bounds(g, rule, &state);
+            return Some(now + seconds(close.saturating_sub(state.used)));
+        };
+        if self.regular_due(rule, &state, now) {
+            return Some(now + length(&regular(&state)));
+        }
+        if self.pending(g, rule, &state) > 0 {
+            let extra = Session {
+                extras: state.extras + 1,
+                extra_only: true,
+                used: 0,
+                ended: None,
+                ..state
+            };
+            return Some(now + length(&extra));
+        }
+        let start = self.next_start(rule, &state, ended)?;
+        Some(start + length(&regular(&state)))
     }
 
     /// Seconds of the session's limit and of when it closes: its minutes,
@@ -1763,6 +1815,47 @@ mod tests {
         assert_eq!(
             ledger.review(&l, &active(&["Games"]), later).closed,
             vec!["Games".to_owned()]
+        );
+    }
+
+    #[test]
+    fn playable_until_is_when_the_apps_would_close() {
+        // Daily: 120 minutes with 15 to finish, 30 used, 20 given.
+        let daily = limits(vec![group("Games", 120, 15)]);
+        let mut ledger = Ledger::new(day(5));
+        ledger.add("Games", minutes(30));
+        ledger.set_extra([("Games".to_owned(), minutes(20))].into());
+        assert_eq!(
+            ledger.playable_until(&daily, "Games", 0),
+            Some(60 * (120 + 20 - 30)),
+            "more time doesn't add a second time to finish"
+        );
+        assert_eq!(ledger.playable_until(&daily, "Nope", 0), None);
+
+        // Sessions of 30 with 15 to finish and an hour's break.
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(5));
+        assert_eq!(
+            ledger.playable_until(&l, "Games", 0),
+            Some(minutes(45) as i64)
+        );
+        play(&mut ledger, &l, 0, 10);
+        assert_eq!(
+            ledger.playable_until(&l, "Games", 600),
+            Some(600 + minutes(35) as i64)
+        );
+        play(&mut ledger, &l, 600, 35);
+        let ended = ledger.session("Games").ended.unwrap();
+        // On a break: the next session, after it.
+        assert_eq!(
+            ledger.playable_until(&l, "Games", ended + 60),
+            Some(ended + 3600 + minutes(45) as i64)
+        );
+        // Unless more time opens an extra session now.
+        ledger.set_extra([("Games".to_owned(), minutes(10))].into());
+        assert_eq!(
+            ledger.playable_until(&l, "Games", ended + 60),
+            Some(ended + 60 + minutes(10) as i64)
         );
     }
 

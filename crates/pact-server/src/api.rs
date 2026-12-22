@@ -2050,12 +2050,9 @@ async fn add_extension(
     Ok(Json(json!({ "id": id })))
 }
 
-/// Time someone takes for a group this close to night mode also moves night
-/// mode back by as much, so it can be used; once, from the allowance.
-const NIGHT_ALONG_WITHIN: i64 = 60 * 60;
-
-/// Moves tonight's night mode back by `minutes` if it starts within
-/// [`NIGHT_ALONG_WITHIN`] on any of the person's devices.
+/// When more time someone took for `group` would have them playing into
+/// tonight's night mode, moves night mode back by that overlap, at most the
+/// time taken: they can use it, and it comes from their allowance once.
 fn move_night_along(
     db: &Connection,
     user: i64,
@@ -2066,41 +2063,95 @@ fn move_night_along(
     let Some(rules) = rules_of(db, user)? else {
         return Ok(());
     };
-    let delayed: i64 = db.query_row(
-        "SELECT coalesce(sum(minutes), 0) FROM extensions
-         WHERE user_id = ?1 AND day = ?2 AND grp = ?3",
-        params![user, day.to_string(), pact_core::NIGHT_DELAY],
-        |row| row.get(0),
-    )?;
+    let net = |grp: &str| -> ApiResult<i64> {
+        Ok(db.query_row(
+            "SELECT coalesce(sum(minutes), 0) FROM extensions
+             WHERE user_id = ?1 AND day = ?2 AND grp = ?3",
+            params![user, day.to_string(), grp],
+            |row| row.get(0),
+        )?)
+    };
+    let delayed = net(pact_core::NIGHT_DELAY)?;
     if delayed >= i64::from(MAX_EXTRA_MINUTES) {
         return Ok(());
     }
-    let delays = pact_core::Delay::for_day(
+
+    // When the group's time runs out, the grant included, if played on.
+    let limits = rules.limits.on(day);
+    let mut ledger = pact_core::Ledger::new(day);
+    ledger.others = db
+        .prepare(
+            "SELECT grp, SUM(seconds) FROM usage
+             WHERE day = ?1 AND device_id IN (SELECT id FROM devices WHERE user_id = ?2)
+             GROUP BY grp",
+        )?
+        .query_map(params![day.to_string(), user], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let given = net(group)?;
+    let seconds = |m: i64| m.unsigned_abs() * 60;
+    if given > 0 {
+        ledger.set_extra([(group.to_owned(), seconds(given))].into());
+    } else if given < 0 {
+        ledger.set_less([(group.to_owned(), seconds(given))].into());
+    }
+    ledger.sessions = shared_sessions(db, user, day, None)?;
+    ledger.taken = db
+        .prepare(
+            "SELECT minutes * 60, created_at FROM extensions
+             WHERE user_id = ?1 AND created_by = ?1 AND day = ?2 AND grp = ?3
+               AND minutes > 0 AND free = 0",
+        )?
+        .query_map(params![user, day.to_string(), group], |row| {
+            Ok(pact_core::Taken {
+                group: group.to_owned(),
+                seconds: row.get::<_, i64>(0)?.max(0) as u64,
+                at: row.get(1)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let Some(until) = ledger.playable_until(&limits, group, now()) else {
+        return Ok(());
+    };
+
+    // Tonight's night mode, the earliest on any of the person's devices.
+    let zone = crate::zone::get(db);
+    let local = chrono::Utc::now().with_timezone(&zone).naive_local();
+    let delays: Vec<pact_core::Delay> = pact_core::Delay::for_day(
         day,
         rules.limits.day_starts,
         u32::try_from(delayed.max(0)).unwrap_or(0),
     )
     .into_iter()
-    .collect::<Vec<_>>();
-    let local = chrono::Utc::now()
-        .with_timezone(&crate::zone::get(db))
-        .naive_local();
+    .collect();
     let names: Vec<String> = db
         .prepare("SELECT name FROM devices WHERE user_id = ?1")?
         .query_map([user], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let soon = names
+    let starts = names
         .iter()
         .map(|n| Some(n.as_str()))
         .chain([None])
-        .any(|device| {
+        .filter_map(|device| {
             let night = rules.night.for_device(device).delayed(delays.clone());
-            !night.is_night(local)
-                && night
-                    .next_start(local)
-                    .is_some_and(|start| (start - local).num_seconds() <= NIGHT_ALONG_WITHIN)
-        });
-    if soon {
+            if night.is_night(local) {
+                return None;
+            }
+            let start = night.next_start(local)?;
+            start.and_local_timezone(zone).earliest()
+        })
+        .map(|start| start.timestamp())
+        .min();
+    let Some(start) = starts else {
+        return Ok(());
+    };
+    let overlap = (until - start + 59) / 60;
+    let along = overlap.min(i64::from(minutes));
+    if along > 0 {
         db.execute(
             "INSERT INTO extensions (user_id, day, grp, minutes, note, created_by, created_at, free)
              VALUES (?1, ?2, ?3, ?4, ?5, ?1, ?6, 1)",
@@ -2108,7 +2159,7 @@ fn move_night_along(
                 user,
                 day.to_string(),
                 pact_core::NIGHT_DELAY,
-                minutes,
+                along,
                 format!("along with the {group} time"),
                 now()
             ],
