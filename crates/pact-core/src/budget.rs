@@ -526,6 +526,11 @@ pub struct Ledger {
     /// Sessions of groups used in sessions, as far as any device knows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, Session>,
+    /// More time the person took themselves today, from their allowance,
+    /// with when: for groups used in sessions, time taken well into a break
+    /// waits for the next session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken: Vec<Taken>,
     /// The smallest warning threshold given per group.
     #[serde(default)]
     warned: BTreeMap<String, u32>,
@@ -537,6 +542,20 @@ pub struct Ledger {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub recounts: u32,
 }
+
+/// More time someone took themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub group: String,
+    pub seconds: u64,
+    /// When, in Unix time.
+    pub at: i64,
+}
+
+/// Time someone takes themselves this soon after a session ends goes on
+/// with it: the apps open again at once. Taken later in the break, it waits
+/// for the next session.
+pub const ADD_TO_SESSION_FOR: i64 = 5 * 60;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
@@ -562,6 +581,7 @@ impl Ledger {
             less: BTreeMap::new(),
             apps: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            taken: Vec::new(),
             warned: BTreeMap::new(),
             announced: BTreeSet::new(),
             recounts: 0,
@@ -838,7 +858,7 @@ impl Ledger {
                         extra_only: false,
                         ..state
                     }
-                } else if self.pending(&group.name, &state) > 0 {
+                } else if self.pending(group, rule, &state) > 0 {
                     // More time while the apps were closed: a session of
                     // just that, now.
                     Session {
@@ -933,8 +953,29 @@ impl Ledger {
     }
 
     /// More time to use in an extra session, given while the apps are closed.
-    fn pending(&self, group: &str, state: &Session) -> u64 {
-        u64::try_from(self.given_since(group, state)).unwrap_or(0)
+    /// Time the person took themselves well into a break waits for the next
+    /// session instead, when the day has one.
+    fn pending(&self, group: &Group, rule: Sessions, state: &Session) -> u64 {
+        let given = self.given_since(&group.name, state);
+        let waiting = self.waiting(group, rule, state);
+        u64::try_from(given - i64::try_from(waiting).unwrap_or(i64::MAX)).unwrap_or(0)
+    }
+
+    /// Seconds the person took themselves since the last session ended, more
+    /// than [`ADD_TO_SESSION_FOR`] into the break: they go to the next
+    /// session. None after the last one, when there's no next session.
+    pub fn waiting(&self, group: &Group, rule: Sessions, state: &Session) -> u64 {
+        let Some(ended) = state.ended else {
+            return 0;
+        };
+        if state.number >= rule.per_day {
+            return 0;
+        }
+        self.taken
+            .iter()
+            .filter(|t| t.group == group.name && t.at > ended + ADD_TO_SESSION_FOR)
+            .map(|t| t.seconds)
+            .sum()
     }
 
     /// Whether the next regular session may begin: the break is over and
@@ -949,7 +990,7 @@ impl Ledger {
     /// the next regular one, or an extra one for more time given since.
     fn may_start(&self, group: &Group, rule: Sessions, state: &Session, now: i64) -> bool {
         state.ended.is_some()
-            && (self.regular_due(rule, state, now) || self.pending(&group.name, state) > 0)
+            && (self.regular_due(rule, state, now) || self.pending(group, rule, state) > 0)
     }
 
     /// When the next regular session may begin, if the day has one left.
@@ -1723,6 +1764,63 @@ mod tests {
             ledger.review(&l, &active(&["Games"]), later).closed,
             vec!["Games".to_owned()]
         );
+    }
+
+    #[test]
+    fn time_taken_late_in_a_break_waits_for_the_next_session() {
+        let l = sessions_group();
+        let mut ledger = Ledger::new(day(5));
+        let (_, closed) = play(&mut ledger, &l, 0, 45);
+        assert!(closed);
+        let ended = ledger.session("Games").ended.unwrap();
+        let take = |ledger: &mut Ledger, minutes_taken: u64, at: i64| {
+            ledger.taken.push(Taken {
+                group: "Games".into(),
+                seconds: minutes(minutes_taken),
+                at,
+            });
+            let total = ledger.taken.iter().map(|t| t.seconds).sum();
+            ledger.set_extra([("Games".to_owned(), total)].into());
+        };
+
+        // Taken 3 minutes into the break: the apps open again at once.
+        take(&mut ledger, 10, ended + 180);
+        assert_eq!(ledger.break_until(&l, "Games", ended + 181), None);
+        play(&mut ledger, &l, ended + 181, 10);
+        let session = ledger.session("Games");
+        assert_eq!((session.number, session.extras), (1, 1));
+        let ended = session.ended.unwrap();
+
+        // Taken 20 minutes into the next break: closed until the break
+        // ends, then the next session is that much longer.
+        take(&mut ledger, 15, ended + 1200);
+        assert_eq!(
+            ledger.break_until(&l, "Games", ended + 1201),
+            Some(Some(ended + 3600))
+        );
+        ledger.track_sessions(&l, &active(&["Games"]), 60, ended + 1201);
+        assert_eq!(ledger.session("Games").extras, 1, "no extra session");
+        ledger.track_sessions(&l, &active(&["Games"]), 60, ended + 3600);
+        let session = ledger.session("Games");
+        assert_eq!(session.number, 2);
+        let group = &l.groups[0];
+        let bounds = ledger.session_bounds(group, group.sessions.unwrap(), &session);
+        assert_eq!(
+            bounds,
+            (minutes(45), minutes(45)),
+            "30 + 15, then 15 to finish"
+        );
+
+        // After the last session there's nothing to wait for.
+        let last = Session {
+            number: 3,
+            ended: Some(10_000),
+            extra_base: ledger.extra("Games"),
+            ..session
+        };
+        ledger.sessions.insert("Games".into(), last);
+        take(&mut ledger, 15, 20_000);
+        assert_eq!(ledger.break_until(&l, "Games", 20_001), None);
     }
 
     #[test]

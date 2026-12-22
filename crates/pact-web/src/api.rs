@@ -142,6 +142,9 @@ pub struct Extension {
     pub note: String,
     pub by: String,
     pub created_at: i64,
+    /// Taken by a member from their own allowance.
+    #[serde(default)]
+    pub taken: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

@@ -848,6 +848,11 @@ impl<P: Platform> Agent<P> {
         {
             self.state.ledger.merge_sessions(&shared.groups);
         }
+        if let Some(taken) = answer.taken
+            && taken.day == self.state.ledger.day
+        {
+            self.state.ledger.taken = taken.grants;
+        }
         if let Some(mut extra) = answer.extra
             && extra.day == self.state.ledger.day
         {

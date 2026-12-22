@@ -1702,6 +1702,30 @@ async fn device_report(
         None => (Value::Null, Value::Null),
     };
 
+    // What the person took themselves, with when: for sessions, time taken
+    // well into a break waits for the next one.
+    let taken = match report.usage.iter().map(|u| u.day).max() {
+        Some(day) => {
+            let grants = transaction
+                .prepare(
+                    "SELECT grp, minutes * 60, created_at FROM extensions
+                     WHERE user_id = ?1 AND created_by = ?1 AND day = ?2 AND minutes > 0
+                       AND free = 0
+                       AND (SELECT role FROM users WHERE id = ?1) = 'member'",
+                )?
+                .query_map(params![device.owner, day.to_string()], |row| {
+                    Ok(json!({
+                        "group": row.get::<_, String>(0)?,
+                        "seconds": row.get::<_, i64>(1)?,
+                        "at": row.get::<_, i64>(2)?,
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            json!({ "day": day, "grants": grants })
+        }
+        None => Value::Null,
+    };
+
     let sessions = match report.usage.iter().map(|u| u.day).max() {
         Some(day) => {
             let groups = shared_sessions(&transaction, device.owner, day, Some(device.id))?;
@@ -1742,6 +1766,7 @@ async fn device_report(
         "extra": extra,
         "less": less,
         "sessions": sessions,
+        "taken": taken,
         "more_time": more_time,
         "updates": updates,
         "sites": own_sites,
@@ -1841,7 +1866,7 @@ fn allowance(db: &Connection, user: i64, day: NaiveDate) -> ApiResult<(u32, u32)
         .ok_or(ApiError::NotFound)?;
     let used: i64 = db.query_row(
         "SELECT coalesce(sum(minutes), 0) FROM extensions
-         WHERE user_id = ?1 AND created_by = ?1 AND day = ?2",
+         WHERE user_id = ?1 AND created_by = ?1 AND day = ?2 AND free = 0",
         params![user, day.to_string()],
         |row| row.get(0),
     )?;
@@ -1967,6 +1992,9 @@ async fn add_extension(
         ],
     )?;
     let id = db.last_insert_rowid();
+    if !approver && !less && group != pact_core::NIGHT_DELAY {
+        move_night_along(&db, owner, body.day, group, body.minutes)?;
+    }
     if !approver {
         let targets = push::targets(
             &db,
@@ -2022,6 +2050,73 @@ async fn add_extension(
     Ok(Json(json!({ "id": id })))
 }
 
+/// Time someone takes for a group this close to night mode also moves night
+/// mode back by as much, so it can be used; once, from the allowance.
+const NIGHT_ALONG_WITHIN: i64 = 60 * 60;
+
+/// Moves tonight's night mode back by `minutes` if it starts within
+/// [`NIGHT_ALONG_WITHIN`] on any of the person's devices.
+fn move_night_along(
+    db: &Connection,
+    user: i64,
+    day: NaiveDate,
+    group: &str,
+    minutes: i32,
+) -> ApiResult<()> {
+    let Some(rules) = rules_of(db, user)? else {
+        return Ok(());
+    };
+    let delayed: i64 = db.query_row(
+        "SELECT coalesce(sum(minutes), 0) FROM extensions
+         WHERE user_id = ?1 AND day = ?2 AND grp = ?3",
+        params![user, day.to_string(), pact_core::NIGHT_DELAY],
+        |row| row.get(0),
+    )?;
+    if delayed >= i64::from(MAX_EXTRA_MINUTES) {
+        return Ok(());
+    }
+    let delays = pact_core::Delay::for_day(
+        day,
+        rules.limits.day_starts,
+        u32::try_from(delayed.max(0)).unwrap_or(0),
+    )
+    .into_iter()
+    .collect::<Vec<_>>();
+    let local = chrono::Utc::now()
+        .with_timezone(&crate::zone::get(db))
+        .naive_local();
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM devices WHERE user_id = ?1")?
+        .query_map([user], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let soon = names
+        .iter()
+        .map(|n| Some(n.as_str()))
+        .chain([None])
+        .any(|device| {
+            let night = rules.night.for_device(device).delayed(delays.clone());
+            !night.is_night(local)
+                && night
+                    .next_start(local)
+                    .is_some_and(|start| (start - local).num_seconds() <= NIGHT_ALONG_WITHIN)
+        });
+    if soon {
+        db.execute(
+            "INSERT INTO extensions (user_id, day, grp, minutes, note, created_by, created_at, free)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?1, ?6, 1)",
+            params![
+                user,
+                day.to_string(),
+                pact_core::NIGHT_DELAY,
+                minutes,
+                format!("along with the {group} time"),
+                now()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// More time given, newest first, optionally for one person or a range.
 async fn list_extensions(
     State(state): State<Shared>,
@@ -2035,7 +2130,8 @@ async fn list_extensions(
         .unwrap_or_else(|| to - chrono::Duration::days(30));
     let db = state.db();
     let mut statement = db.prepare(
-        "SELECT e.id, e.user_id, o.name, e.day, e.grp, e.minutes, e.note, b.name, e.created_at
+        "SELECT e.id, e.user_id, o.name, e.day, e.grp, e.minutes, e.note, b.name, e.created_at,
+                e.created_by = e.user_id AND o.role = 'member' AND e.free = 0 AND e.minutes > 0
          FROM extensions e JOIN users o ON o.id = e.user_id JOIN users b ON b.id = e.created_by
          WHERE e.day >= ?1 AND e.day <= ?2 AND (?3 IS NULL OR e.user_id = ?3)
          ORDER BY e.id DESC",
@@ -2054,6 +2150,8 @@ async fn list_extensions(
                     "note": row.get::<_, String>(6)?,
                     "by": row.get::<_, String>(7)?,
                     "created_at": row.get::<_, i64>(8)?,
+                    // Taken by a member from their allowance.
+                    "taken": row.get::<_, bool>(9)?,
                 }))
             },
         )?

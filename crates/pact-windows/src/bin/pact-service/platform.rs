@@ -11,9 +11,7 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSSendMessageW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_RESULT,
-};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MESSAGEBOX_RESULT};
 use windows::core::PCWSTR;
 
 use crate::log;
@@ -127,7 +125,9 @@ fn show(sessions: &[u32], text: &str) {
                 title_bytes,
                 PCWSTR(message.as_ptr()),
                 message_bytes,
-                MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
+                // Not brought to the front: the service can't tell whether a
+                // game is in full screen, and that would switch it out.
+                MB_OK | MB_ICONWARNING,
                 0,
                 &mut response,
                 false,

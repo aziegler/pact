@@ -92,6 +92,9 @@ pub struct Answer {
     /// Websites the owner sorted into groups themselves.
     #[serde(default)]
     pub sites: Option<BTreeMap<String, String>>,
+    /// More time the owner took themselves, with when.
+    #[serde(default)]
+    pub taken: Option<TakenToday>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -112,6 +115,12 @@ pub struct Own {
 pub struct Others {
     pub day: NaiveDate,
     pub seconds: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TakenToday {
+    pub day: NaiveDate,
+    pub grants: Vec<pact_core::Taken>,
 }
 
 /// One round with the server.

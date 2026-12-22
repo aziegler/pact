@@ -18,8 +18,9 @@ pub mod signed_key {
 }
 
 pub use budget::{
-    Counting, DayRule, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY, NIGHT_DELAY,
-    NO_LIMIT, Notice, OTHER_APPS, OTHERS_GROUP, Others, Review, Session, Sessions, is_protected,
+    ADD_TO_SESSION_FOR, Counting, DayRule, Group, Ledger, Limits, MAX_APP_NAME, MAX_APPS_PER_DAY,
+    NIGHT_DELAY, NO_LIMIT, Notice, OTHER_APPS, OTHERS_GROUP, Others, Review, Session, Sessions,
+    Taken, is_protected,
 };
 pub use event::EventKind;
 pub use names::default_label;

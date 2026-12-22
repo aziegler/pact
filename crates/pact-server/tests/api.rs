@@ -1478,6 +1478,93 @@ async fn more_time_reaches_the_persons_devices_for_that_day() {
 }
 
 #[tokio::test]
+async fn time_taken_just_before_night_mode_moves_it_along_once() {
+    let t = Test::new();
+    let parent = t.login("parent").await;
+    let him = t.login("him").await;
+    let local = chrono::Utc::now()
+        .with_timezone(&chrono_tz::Europe::Paris)
+        .naive_local();
+    let night_in = |minutes: i64| {
+        let start = local + chrono::Duration::minutes(minutes);
+        let end = start + chrono::Duration::hours(3);
+        let mut rules = rules(60);
+        rules["night"]["windows"] = json!([{
+            "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "start": start.format("%H:%M").to_string(),
+            "end": end.format("%H:%M").to_string(),
+        }]);
+        rules
+    };
+    t.call(
+        "PUT",
+        "/api/users/2/allowance",
+        Some(&parent),
+        Some(json!({"daily_minutes": 60})),
+    )
+    .await;
+    let (_, body, _) = t
+        .call(
+            "POST",
+            "/api/devices",
+            Some(&parent),
+            Some(json!({"name": "PC", "user": 2})),
+        )
+        .await;
+    let pc = format!("device:{}", body["token"].as_str().unwrap());
+    let today = chrono::Utc::now().date_naive();
+    let take = async |minutes: u32| {
+        let body = json!({"day": today, "group": "Games", "minutes": minutes});
+        let (status, _, _) = t
+            .call("POST", "/api/extensions", Some(&him), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    };
+    let report = async || {
+        let body = json!({
+            "device_time": chrono::Utc::now().timestamp(),
+            "usage": [{"day": today, "seconds": {}}],
+        });
+        t.call("POST", "/api/device/report", Some(&pc), Some(body))
+            .await
+            .1
+    };
+
+    // Night mode is 3 hours away: only Games gets the time.
+    t.call(
+        "PUT",
+        "/api/config?user=2",
+        Some(&parent),
+        Some(night_in(180)),
+    )
+    .await;
+    take(15).await;
+    let answer = report().await;
+    assert_eq!(answer["extra"]["seconds"], json!({"Games": 900}));
+    // His devices know when he took it, for sessions.
+    assert_eq!(answer["taken"]["grants"][0]["group"], "Games");
+    assert_eq!(answer["taken"]["grants"][0]["seconds"], 900);
+
+    // 30 minutes away: night mode moves along, from the same allowance.
+    t.call(
+        "PUT",
+        "/api/config?user=2",
+        Some(&parent),
+        Some(night_in(30)),
+    )
+    .await;
+    take(20).await;
+    let answer = report().await;
+    assert_eq!(
+        answer["extra"]["seconds"],
+        json!({"Games": 2100, "Night mode": 1200})
+    );
+    assert_eq!(answer["taken"]["grants"].as_array().unwrap().len(), 2);
+    let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
+    assert_eq!(allowance["used_minutes"], 35);
+}
+
+#[tokio::test]
 async fn members_take_more_time_from_their_daily_allowance() {
     let t = Test::new();
     let parent = t.login("parent").await;

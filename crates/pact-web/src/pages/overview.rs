@@ -140,7 +140,7 @@ fn TodayCard(config: Option<ConfigView>, owned: BTreeSet<String>) -> Element {
                     limit: limit.map(|l| (l as i32 + extra.get(&name).copied().unwrap_or(0)).max(0) as u32),
                     extra: extra.get(&name).copied().unwrap_or(0),
                 }
-                if let Some(info) = session_info(&limits, &sessions, &name, extra.get(&name).copied().unwrap_or(0)) {
+                if let Some(info) = session_info(&limits, &sessions, &name, extra.get(&name).copied().unwrap_or(0), &extensions) {
                     SessionRows { completed: info.completed, current: info.current, next: info.next }
                 }
                 if limit.is_some() && (approver || allowance.as_ref().is_some_and(|a| a.left_minutes > 0)) {
@@ -339,6 +339,7 @@ fn session_info(
     view: &SessionsView,
     group: &str,
     net_extra: i32,
+    extensions: &[Extension],
 ) -> Option<SessionInfo> {
     let rule = limits.groups.iter().find(|g| g.name == group)?.sessions?;
     let session = view.groups.get(group).copied().unwrap_or_default();
@@ -356,6 +357,18 @@ fn session_info(
     let given = i64::from(net_extra) * 60;
     let pending = given - i64::try_from(session.extra_base).unwrap_or(0)
         + i64::try_from(session.less_base).unwrap_or(0);
+    // What he took himself well into the break waits for the next session.
+    let waiting: i64 = match session.ended {
+        Some(ended) if session.number < per_day => extensions
+            .iter()
+            .filter(|e| {
+                e.taken && e.group == group && e.created_at > ended + pact_core::ADD_TO_SESSION_FOR
+            })
+            .map(|e| i64::from(e.minutes) * 60)
+            .sum(),
+        _ => 0,
+    };
+    let pending = pending - waiting;
     let hhmm = |t: i64| {
         crate::util::local(t)
             .map(|t| t.format("%H:%M").to_string())
@@ -398,6 +411,11 @@ fn session_info(
                 }
             } else {
                 "The next session can start now.".to_owned()
+            };
+            let text = if waiting >= 60 {
+                format!("{text} {} min more for the next session.", waiting / 60)
+            } else {
+                text
             };
             (None, Some(text))
         }

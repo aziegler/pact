@@ -4,6 +4,10 @@
 //!
 //! Windows' own notifications are held back while something is full screen,
 //! and a message box from a program in the background can open behind it.
+//!
+//! The exception is a game in exclusive full screen: a window above it makes
+//! Windows switch the game out. The banner waits until the game leaves full
+//! screen; the phone has the notifications meanwhile.
 
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -22,11 +26,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, HWND_TOPMOST, IDC_HAND, LoadCursorW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE,
+    GetMessageW, HWND_TOPMOST, IDC_HAND, IsWindowVisible, LoadCursorW, MB_ICONWARNING, MB_OK, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos,
     ShowWindow, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -111,12 +117,26 @@ pub fn show(text: &str, link: Option<(String, String)>) {
     }
 }
 
+/// Whether a game runs in exclusive full screen, which a window above it
+/// would switch out.
+fn game_full_screen() -> bool {
+    // SAFETY: no arguments; it only reports a state.
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// How often to look whether the game has left full screen.
+const WAIT_FOR_GAME: Duration = Duration::from_secs(2);
+
 fn hwnd(number: isize) -> HWND {
     HWND(number as *mut _)
 }
 
 /// Creates the banner and runs its messages until it closes.
 fn run() {
+    while game_full_screen() {
+        thread::sleep(WAIT_FOR_GAME);
+    }
     // SAFETY: the class and window use static strings and a valid window
     // procedure; the window is used only on this thread, which pumps its
     // messages.
@@ -170,6 +190,9 @@ fn run() {
 
 /// Without a banner, the plain message box: better than nothing.
 fn fall_back() {
+    while game_full_screen() {
+        thread::sleep(WAIT_FOR_GAME);
+    }
     let text = {
         let mut state = shared();
         state.starting = false;
@@ -183,7 +206,9 @@ fn fall_back() {
             None,
             PCWSTR(text.as_ptr()),
             w!("Pact"),
-            MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND,
+            // Not brought to the front: that would take the keyboard from
+            // whatever is in use.
+            MB_OK | MB_ICONWARNING,
         );
     }
 }
@@ -448,6 +473,11 @@ unsafe extern "system" fn procedure(
                 let expired = shared().last.is_none_or(|at| at.elapsed() >= SHOWN_FOR);
                 if expired {
                     close(window);
+                } else if game_full_screen() {
+                    // Out of the game's way until it leaves full screen.
+                    if IsWindowVisible(window).as_bool() {
+                        let _ = ShowWindow(window, SW_HIDE);
+                    }
                 } else {
                     // Back above anything that came up over it, such as a
                     // video switching to full screen.

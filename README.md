@@ -201,7 +201,11 @@ it). Given while the apps are closed, during a break or after the last
 session, it opens an extra session of just that time, straight away and with
 no time to finish, followed by a new break; extra sessions don't count among
 the day's sessions. Given during a break but used only once it's over, it
-makes the next session that much longer. Time taken away shortens the
+makes the next session that much longer. Time a member takes from their own
+allowance is different during a break: in its first 5 minutes it goes on
+with the session that just ended, the apps opening again at once; later in
+the break it's added to the next session, and the apps stay closed until
+then (after the last session, it opens them at once). Time taken away shortens the
 running session or, during a break, the next one. Sessions are shared
 by the person's devices, through the server: a break on the PC holds on the
 phone. Devices from before sessions refuse rules that use them, until they
@@ -239,7 +243,9 @@ How it behaves:
   (their Rules page, "More time"). The member then gives themselves time
   from it on Today, for the current day only, and approvers get a
   notification each time. Time an approver gives doesn't use the
-  allowance.
+  allowance. Time taken for a group in the hour before night mode also moves
+  night mode back as much, without using the allowance twice: it's listed
+  as "along with the Games time".
 - Limit notifications have a **More time…** button (on browsers that show
   buttons; elsewhere tapping the notification does the same): it opens
   Today for that person with the group's choices ready.
@@ -616,6 +622,7 @@ On a standard Windows account, or by choosing 2 when setup asks:
 |---|---|---|
 | U1 | Double-click `pact-setup.exe`, choose 2, type a code | Installed and running without any administrator prompt; the dashboard shows the PC reporting |
 | U2 | Use a group's app until its limit, with a video full screen in front | Warnings on the amber banner above the video, then the app closes |
+| U2c | Play a game in exclusive full screen (League: Fullscreen, not Borderless) until a warning | No banner and the game stays in front; the banner shows once the game leaves full screen. Warnings also reach a phone with limit notifications on |
 | U2b | On a limit banner, click "More time…" | The browser opens Today for this person with that group's choices showing; the banner closes. Clicking elsewhere on it only closes it |
 | U3 | A night window a few minutes away | Warnings, then the session locks, and locks again after unlocking |
 | U4 | Log out and back in, then shut down and start again | Pact starts by itself; both stops show as info, not problems |

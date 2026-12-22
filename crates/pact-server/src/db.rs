@@ -167,6 +167,9 @@ fn migrate(db: &Connection) -> rusqlite::Result<()> {
         "daily_extra_minutes",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    // Night mode moved along with more time someone took late in the evening:
+    // it doesn't use their allowance a second time.
+    add_column(db, "extensions", "free", "INTEGER NOT NULL DEFAULT 0")?;
     for table in ["configs", "devices", "requests"] {
         db.execute(
             &format!(
