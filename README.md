@@ -67,6 +67,18 @@ for the rules from the server. From then on, rules change on the dashboard.
 Double-clicking `pact-setup.exe` on a PC where Pact is installed moves it to
 the server and code you type, such as after "New code" on the Devices page.
 
+Setup also asks Microsoft Defender to leave `C:\Program Files\Pact` and
+`C:\ProgramData\Pact` alone: its machine-learning detection has taken
+`pact-helper.exe` for a trojan and deleted it, since it watches the window in
+front and closes programs. Only SYSTEM and administrators can write there. The
+service adds the same exclusions each time it starts. With another antivirus,
+add them by hand.
+
+If the service isn't running, such as after an antivirus deleted its
+programs, double-clicking `pact-setup.exe` offers to repair it: it puts the
+programs next to it back and starts the service, keeping the settings, rules
+and usage. `pact-setup update` does the same.
+
 The same from a terminal opened as administrator (a device token works in
 place of the code):
 

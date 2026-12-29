@@ -133,6 +133,13 @@ mod imp {
         let paths = paths();
         let _ = fs::create_dir_all(&paths.dir);
         remove_old_programs();
+        // For PCs installed before setup added them, and in case they were
+        // removed. PowerShell takes a few seconds, so not on this thread.
+        std::thread::spawn(|| {
+            if let Err(error) = pact_windows::defender::exclude() {
+                log(&format!("note: {error}"));
+            }
+        });
         match pact_agent_server(&paths) {
             Some(server) => {
                 if let Err(error) = pact_windows::browser::require_extension(&server) {

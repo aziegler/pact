@@ -70,6 +70,11 @@ but stopping shows on the dashboard):
                                 (A;;CCLCSWLOCRRCWD;;;BA)\
                                 (A;;CCLCSWLOCRRC;;;IU)";
 
+    /// The usual rights, plus starting it (RP) for administrators.
+    const REPAIR_SDDL: &str = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)\
+                               (A;;CCLCSWRPLOCRRCWD;;;BA)\
+                               (A;;CCLCSWLOCRRC;;;IU)";
+
     // Well-known SIDs, because group names are translated on non-English Windows.
     const SID_SYSTEM: &str = "*S-1-5-18";
     const SID_ADMINISTRATORS: &str = "*S-1-5-32-544";
@@ -161,7 +166,12 @@ but stopping shows on the dashboard):
             return install_user(&server, &code);
         }
         println!("Pact setup\n");
-        if installed
+        if installed && !service_alive()? {
+            if ask_yes("Pact is installed but its service isn't running. Repair it? [Y/n] ")? {
+                println!();
+                return update();
+            }
+        } else if installed
             && differs(&[SERVICE_EXE, HELPER_EXE], &program_dir())?
             && ask_yes("This folder has another version of Pact. Update to it? [Y/n] ")?
         {
@@ -242,6 +252,10 @@ but stopping shows on the dashboard):
                 return Err(format!("{exe} must be next to pact-setup").into());
             }
         }
+        exclude_from_defender();
+        if !service_alive()? {
+            return repair(&here);
+        }
         if !differs(&[SERVICE_EXE, HELPER_EXE], &program_dir())? {
             println!("Pact already runs these programs.");
             return Ok(());
@@ -275,6 +289,72 @@ but stopping shows on the dashboard):
         // Windows starts it again 5 seconds after it ends.
         thread::sleep(Duration::from_secs(7));
         println!("Pact is updated and running again.");
+        Ok(())
+    }
+
+    /// Defender has taken pact-helper for a trojan and deleted it. Not being
+    /// able to add the exclusions isn't fatal: another antivirus, or a policy.
+    fn exclude_from_defender() {
+        match pact_windows::defender::exclude() {
+            Ok(()) => println!("Defender leaves Pact's folders alone."),
+            Err(error) => println!("note: {error}"),
+        }
+    }
+
+    /// Running, or about to be. A service Windows has given up restarting,
+    /// such as when its program was deleted, is neither.
+    fn service_alive() -> Result<bool, Box<dyn Error>> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .map_err(|e| {
+            format!("could not reach the service manager (run as administrator): {e}")
+        })?;
+        let state = manager
+            .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)?
+            .query_status()?
+            .current_state;
+        Ok(matches!(
+            state,
+            ServiceState::Running | ServiceState::StartPending
+        ))
+    }
+
+    /// Puts the programs back for a service that isn't running, and starts
+    /// it. Settings, rules and usage stay. Administrators may start the
+    /// service but not stop it, so the right to start it is given for the
+    /// moment, then the usual ones put back.
+    fn repair(here: &Path) -> Result<(), Box<dyn Error>> {
+        println!("The Pact service isn't running: putting its programs back and starting it…");
+        // Copies Firefox started for the extension keep the file in use.
+        pact_windows::processes::end_all(HELPER_EXE);
+        let programs = program_dir();
+        fs::create_dir_all(&programs)?;
+        for exe in [SERVICE_EXE, HELPER_EXE] {
+            let target = programs.join(exe);
+            let aside = programs.join(format!("{exe}.old"));
+            let _ = fs::remove_file(&aside);
+            if target.exists() {
+                fs::rename(&target, &aside)?;
+            }
+            fs::copy(here.join(exe), &target)?;
+            user::unblock(&target);
+        }
+        let _ = fs::remove_dir_all(update_dir());
+        keep_setup_copy(here, &programs);
+
+        run("sc.exe", &["sdset", SERVICE_NAME, REPAIR_SDDL])?;
+        let started = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .and_then(|manager| manager.open_service(SERVICE_NAME, ServiceAccess::START))
+            .and_then(|service| service.start::<OsString>(&[]));
+        let restored = run("sc.exe", &["sdset", SERVICE_NAME, SERVICE_SDDL]);
+        started.map_err(|e| format!("could not start the service: {e}"))?;
+        restored?;
+        thread::sleep(Duration::from_secs(5));
+        if !service_alive()? {
+            return Err(
+                format!("the service stopped again: see {}", paths().log().display()).into(),
+            );
+        }
+        println!("Pact is repaired and running again.");
         Ok(())
     }
 
@@ -430,6 +510,9 @@ but stopping shows on the dashboard):
 
         let programs = program_dir();
         fs::create_dir_all(&programs)?;
+        fs::create_dir_all(&paths().dir)?;
+        // Before the programs land, or Defender may delete them at once.
+        exclude_from_defender();
         for exe in [SERVICE_EXE, HELPER_EXE] {
             fs::copy(here.join(exe), programs.join(exe))?;
             user::unblock(&programs.join(exe));

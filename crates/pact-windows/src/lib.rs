@@ -11,6 +11,7 @@ use pact_core::{Config, public_key_from_text, verify_config};
 pub mod audio;
 pub mod banner;
 pub mod browser;
+pub mod defender;
 pub mod processes;
 pub mod session;
 pub mod user;
