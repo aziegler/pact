@@ -306,9 +306,20 @@ mod imp {
     }
 
     /// The files an update renamed aside, once nothing runs from them.
+    /// Also those a repair renamed aside, as `<exe>.<time>.old`.
     fn remove_old_programs() {
-        for exe in [SERVICE_EXE, HELPER_EXE] {
-            let _ = fs::remove_file(program_dir().join(format!("{exe}.old")));
+        let Ok(entries) = fs::read_dir(program_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".old")
+                && [SERVICE_EXE, HELPER_EXE]
+                    .iter()
+                    .any(|exe| name.starts_with(&format!("{exe}.")))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 

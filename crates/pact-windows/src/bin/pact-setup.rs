@@ -324,18 +324,36 @@ but stopping shows on the dashboard):
     /// moment, then the usual ones put back.
     fn repair(here: &Path) -> Result<(), Box<dyn Error>> {
         println!("The Pact service isn't running: putting its programs back and starting it…");
-        // Copies Firefox started for the extension keep the file in use.
+        // Copies Firefox started for the extension keep the file in use, as
+        // would a service program Windows lost track of.
         pact_windows::processes::end_all(HELPER_EXE);
+        pact_windows::processes::end_all(SERVICE_EXE);
         let programs = program_dir();
-        fs::create_dir_all(&programs)?;
+        fs::create_dir_all(&programs)
+            .map_err(|e| format!("could not create {}: {e}", programs.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         for exe in [SERVICE_EXE, HELPER_EXE] {
+            let source = here.join(exe);
             let target = programs.join(exe);
-            let aside = programs.join(format!("{exe}.old"));
-            let _ = fs::remove_file(&aside);
             if target.exists() {
-                fs::rename(&target, &aside)?;
+                // A name of its own: an earlier one may still be locked, by
+                // an antivirus for one. The service deletes these.
+                let aside = programs.join(format!("{exe}.{stamp}.old"));
+                if let Err(error) = fs::rename(&target, &aside) {
+                    fs::remove_file(&target).map_err(|_| {
+                        format!("could not move {} aside: {error}", target.display())
+                    })?;
+                }
             }
-            fs::copy(here.join(exe), &target)?;
+            fs::copy(&source, &target).map_err(|e| {
+                format!(
+                    "could not copy {} to {}: {e}",
+                    source.display(),
+                    target.display()
+                )
+            })?;
             user::unblock(&target);
         }
         let _ = fs::remove_dir_all(update_dir());
