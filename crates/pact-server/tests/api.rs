@@ -1512,7 +1512,15 @@ async fn time_taken_that_runs_into_night_mode_moves_it_along_once() {
         )
         .await;
     let pc = format!("device:{}", body["token"].as_str().unwrap());
-    let today = chrono::Utc::now().date_naive();
+    // The budget day, which starts at 04:00: the night delay is for the
+    // night that starts during it.
+    let today = (local - chrono::Duration::hours(4)).date();
+    // From 02:00 the nights below would start after 04:00, so on the next
+    // budget day. The server's clock can't be set, so there's nothing to test.
+    let hour = chrono::Timelike::hour(&local.time());
+    if (2..4).contains(&hour) {
+        return;
+    }
     let take = async |minutes: u32| {
         let body = json!({"day": today, "group": "Games", "minutes": minutes});
         let (status, _, _) = t
@@ -1562,7 +1570,16 @@ async fn time_taken_that_runs_into_night_mode_moves_it_along_once() {
         json!({"Games": 2100, "Night mode": 1200})
     );
     assert_eq!(answer["taken"]["grants"].as_array().unwrap().len(), 2);
-    let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
+    // The day the grants were for: the server's own today is French time,
+    // a day apart from UTC's for an hour each night.
+    let (_, allowance, _) = t
+        .call(
+            "GET",
+            &format!("/api/allowance?day={today}"),
+            Some(&him),
+            None,
+        )
+        .await;
     assert_eq!(allowance["used_minutes"], 35);
 
     // 100 minutes away, 20 of them already moved: Games' 60 + 45 minutes end
@@ -1650,7 +1667,16 @@ async fn members_take_more_time_from_their_daily_allowance() {
         Some(json!({"user": 2, "day": today, "group": "Games", "minutes": 60})),
     )
     .await;
-    let (_, allowance, _) = t.call("GET", "/api/allowance", Some(&him), None).await;
+    // The day the grants were for: the server's own today is French time,
+    // a day apart from UTC's for an hour each night.
+    let (_, allowance, _) = t
+        .call(
+            "GET",
+            &format!("/api/allowance?day={today}"),
+            Some(&him),
+            None,
+        )
+        .await;
     assert_eq!(allowance["daily_minutes"], 45);
     assert_eq!(allowance["used_minutes"], 45);
     assert_eq!(allowance["left_minutes"], 0);
